@@ -34,14 +34,13 @@
 // C++ RunTime Header Files
 #include <cstdlib>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <new>
-#include <mutex>
-#include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include <filesystem>
 
 // wil
@@ -58,7 +57,9 @@
 #undef GetCurrentTime
 
 #include <winrt/base.h>
+#include <winrt/base.h>
 #include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Metadata.h>
@@ -66,6 +67,7 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
