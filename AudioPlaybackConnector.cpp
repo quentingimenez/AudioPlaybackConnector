@@ -147,6 +147,13 @@ bool TryGetArgValue(PCWSTR name, std::wstring& value)
 *  目標端點出現在結果裡就等於激活。端點的 Name 是「<裝置名稱> A2DP SNK」，
 *  Hands-Free 端點裝置名稱也會出現，所以多比對「A2DP SNK」字樣。
 *  列舉失敗時選擇放行：驗證是防禦性的，不能因為驗證機制本身故障就讓所有連線失敗。 */
+// Off: on Windows 11 build 26200 the "<device> A2DP SNK" endpoint is not returned by
+// DeviceInformation::FindAllAsync nor by IMMDeviceEnumerator (any state) while the connection
+// is open, so the check below can never succeed there and closed every working connection
+// after 30 s. Observed with an iPhone on 2026-12-05. Do not turn it back on without a signal
+// that exists on that build.
+#define APC_VERIFY_A2DP_ENDPOINT 0
+
 bool WaitForA2dpEndpointActive(const std::wstring& deviceMac, DWORD timeoutMs)
 {
 	const auto deadline = GetTickCount64() + timeoutMs;
@@ -272,12 +279,14 @@ int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName
 				std::transform(deviceMac.begin(), deviceMac.end(), deviceMac.begin(), towlower);
 			}
 
+#if APC_VERIFY_A2DP_ENDPOINT
 			if (!deviceMac.empty() && !WaitForA2dpEndpointActive(deviceMac, 30000))
 			{
 				DebugLog(L"worker: endpoint NOT active -> APC_E_ENDPOINT_NOT_ACTIVE");
 				result = LOG_HR(APC_E_ENDPOINT_NOT_ACTIVE);
 				opened = false; // 連線物件正常解構（等價於關閉），見下方說明
 			}
+#endif
 		}
 
 		if (opened)
