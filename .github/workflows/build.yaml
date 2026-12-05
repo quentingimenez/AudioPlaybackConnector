@@ -1,4 +1,4 @@
-name: Build Windows x64
+name: Build
 
 on:
   push:
@@ -38,22 +38,14 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (!(Test-Path $vswhere)) { throw "vswhere.exe not found" }
 
-      - name: Generate resources
+      - name: Regenerate translation resources
         shell: pwsh
         run: |
-          cd translate
-          python po2ymo.py ./source/zh_CN.po ./generated/zh_CN.ymo
-          python po2ymo.py ./source/zh_TW.po ./generated/zh_TW.ymo
-          @"
-          #include "../../targetver.h"
-          #include "windows.h"
-
-          LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
-          1 YMO "zh_CN.ymo"
-
-          LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
-          1 YMO "zh_TW.ymo"
-          "@ | Out-File -FilePath ./generated/translate.rc -Encoding utf8
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pip install -r translate/requirements.txt
+          python translate/build_translations.py --check
+          python translate/build_translations.py
 
       - name: Restore NuGet packages
         shell: pwsh
@@ -77,9 +69,9 @@ jobs:
       - name: Generate checksum
         shell: pwsh
         run: |
-          Get-FileHash -Algorithm SHA256 x64/Release/AudioPlaybackConnector64.exe | `
+          Get-FileHash -Algorithm SHA256 Release/x64/AudioPlaybackConnector64.exe | `
             ForEach-Object { "$($_.Hash)  AudioPlaybackConnector64.exe" } | `
-            Out-File -FilePath x64/Release/AudioPlaybackConnector64.exe.sha256 -Encoding ascii
+            Out-File -FilePath Release/x64/AudioPlaybackConnector64.exe.sha256 -Encoding ascii
 
       - name: Publish release
         if: github.ref_type == 'tag'
@@ -100,8 +92,8 @@ jobs:
           }
 
           $assetsToUpload = @(
-            "x64/Release/AudioPlaybackConnector64.exe",
-            "x64/Release/AudioPlaybackConnector64.exe.sha256"
+            "Release/x64/AudioPlaybackConnector64.exe",
+            "Release/x64/AudioPlaybackConnector64.exe.sha256"
           )
           foreach ($assetPath in $assetsToUpload) {
             if (!(Test-Path -Path $assetPath)) {
