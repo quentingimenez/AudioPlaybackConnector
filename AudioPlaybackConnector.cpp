@@ -1,6 +1,7 @@
 #pragma warning(disable:4819)
 #include "pch.h"
 #include "AudioPlaybackConnector.h"
+#include "AudioStreamWatchdog.hpp"
 
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 void SetupFlyout();
@@ -26,9 +27,10 @@ void SetDisplayStatusSafe(const DeviceInformation& device, std::wstring_view sta
 std::wstring FormatWorkerError(DWORD exitCode);
 size_t CountConnected();
 bool TryGetArgValue(PCWSTR name, std::wstring& value);
-int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid);
+int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid, bool allowReopen);
 bool LaunchWorker(const std::wstring& deviceId, uint64_t token);
 void DestroyWorker(uint64_t token);
+void MarkCascadeCandidates(const std::wstring& closingDeviceId);
 
 // 把堆積上的資料交給 UI 執行緒處理。PostMessageW 是執行緒安全的。
 // payload 以傳值方式接手所有權：
@@ -137,61 +139,129 @@ bool TryGetArgValue(PCWSTR name, std::wstring& value)
 // worker 行程本體：整個行程只服務一條連線，結束碼就是結果。
 // ---------------------------------------------------------------------------
 
-/* 開啟成功之後確認 A2DP SNK 捕獲端點真的激活了。藍牙被系統中斷過一次之後，
-*  OpenAsync 可能回 Success 但端點停在「未插入」，連線看起來正常卻沒有聲音
-*  （重現與分析見 docs/research/2026-09-12-bt-interrupt-no-sound.md）。在這裡
-*  攔下來回報 APC_E_ENDPOINT_NOT_ACTIVE，讓使用者看到「失敗可重試」而不是
-*  一條假的連線。
-*
-*  檢測走純 WinRT：FindAllAsync(DeviceClass::AudioCapture) 只回報激活中的端點，
-*  目標端點出現在結果裡就等於激活。端點的 Name 是「<裝置名稱> A2DP SNK」，
-*  Hands-Free 端點裝置名稱也會出現，所以多比對「A2DP SNK」字樣。
-*  列舉失敗時選擇放行：驗證是防禦性的，不能因為驗證機制本身故障就讓所有連線失敗。 */
-// Off: on Windows 11 build 26200 the "<device> A2DP SNK" endpoint is not returned by
-// DeviceInformation::FindAllAsync nor by IMMDeviceEnumerator (any state) while the connection
-// is open, so the check below can never succeed there and closed every working connection
-// after 30 s. Observed with an iPhone on 2026-12-05. Do not turn it back on without a signal
-// that exists on that build.
-#define APC_VERIFY_A2DP_ENDPOINT 0
-
-bool WaitForA2dpEndpointActive(const std::wstring& deviceMac, DWORD timeoutMs)
+// Exit code for a wait on { connection closed, stop requested, parent gone }; nullopt on timeout.
+std::optional<HRESULT> WorkerExitFromWait(DWORD waitResult)
 {
-	const auto deadline = GetTickCount64() + timeoutMs;
-	auto properties = winrt::single_threaded_vector<winrt::hstring>();
-	properties.Append(L"System.Devices.DeviceInstanceId");
-	while (true)
+	switch (waitResult)
 	{
-		try
-		{
-			// DeviceClass 列舉只回報激活中的端點；用 DeviceInstanceId 裡的藍牙 MAC
-			// 對號入座（形如 BTHENUM\DEV_A888CE26E2BE...），比名稱前綴匹配可靠——
-			// 實機測試發現名稱匹配會漏（端點激活了卻報未激活，見提交資訊）。
-			auto endpoints = DeviceInformation::FindAllAsync(L"System.Devices.InterfaceClassGuid:=\"{e6327cad-dcec-4949-ae8a-991e976a79d2}\"", properties).get();
-			for (uint32_t i = 0; i < endpoints.Size(); ++i)
-			{
-				auto d = endpoints.GetAt(i);
-				if (auto v = d.Properties().TryLookup(L"System.Devices.DeviceInstanceId"))
-				{
-					auto instanceId = std::wstring(winrt::unbox_value_or<winrt::hstring>(v, L""));
-					std::transform(instanceId.begin(), instanceId.end(), instanceId.begin(), towlower);
-					if (instanceId.find(deviceMac) != std::wstring::npos)
-						return true;
-				}
-			}
-		}
-		catch (winrt::hresult_error const&)
-		{
-			LOG_CAUGHT_EXCEPTION();
-			return false; // 列舉失敗：視為未激活，走報錯+重試
-		}
-
-		if (GetTickCount64() >= deadline)
-			return false;
-		Sleep(500);
+	case WAIT_TIMEOUT:
+		return std::nullopt;
+	case WAIT_OBJECT_0:
+		return APC_S_REMOTE_CLOSED;
+	case WAIT_OBJECT_0 + 1:
+		return APC_S_STOPPED;
+	case WAIT_OBJECT_0 + 2:
+		return APC_S_PARENT_GONE;
+	default:
+		return LOG_HR(HRESULT_FROM_WIN32(GetLastError()));
 	}
 }
 
-int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid)
+/* Watches an open connection until it ends, and repairs a sink that receives no audio.
+*
+*  Windows 11 can keep the A2DP capture pin running while handing no samples to the audio
+*  engine (seen after the iPhone slept a long time or went out of range): the phone streams,
+*  every UI says connected, nothing is heard. AudioStallPolicy decides from the jack state and
+*  the capture peak; a kick mutes then unmutes the audio service's loopback session, which
+*  restarts the pin; if that does not help, the worker exits with APC_E_AUDIO_STALLED and the
+*  parent opens the connection again. See docs/research/2026-09-12-bt-interrupt-no-sound.md. */
+template <typename Wait>
+HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wait)
+{
+	using namespace apc::stall;
+	Config config;
+	config.reopenAllowed = allowReopen;
+	config.silenceToKickMs = WATCHDOG_SILENCE_TO_KICK_MS;
+	Policy policy(config);
+	std::optional<Binding> binding;
+	uint64_t nextBindMs = 0;
+
+	while (true)
+	{
+		if (auto exit = WorkerExitFromWait(wait(WATCHDOG_SAMPLE_MS)))
+		{
+			return *exit;
+		}
+		const auto now = GetTickCount64();
+
+		if (!binding)
+		{
+			if (now < nextBindMs)
+			{
+				continue;
+			}
+			nextBindMs = now + WATCHDOG_BIND_RETRY_MS;
+			binding = FindBinding(deviceId);
+			if (!binding)
+			{
+				continue;
+			}
+			DebugLog(L"watchdog: bound to capture endpoint " + binding->captureId);
+		}
+
+		const auto peak = ReadPeak(binding->meter.get());
+		const auto muted = ReadMute(binding->volume.get());
+		if (!peak || !muted || !IsSessionAlive(binding->session.get()))
+		{
+			DebugLog(L"watchdog: endpoint or session gone, binding again");
+			binding.reset();
+			continue;
+		}
+
+		const auto streaming = ReadStreaming(binding->capture.get());
+		const auto decision = policy.Observe({ now, streaming, *peak, *muted });
+		if (decision.episodeStarted)
+		{
+			DebugLog(L"watchdog: source started streaming");
+		}
+		if (decision.audioArrived)
+		{
+			DebugLog(L"watchdog: audio after " + std::to_wstring(now - policy.EpisodeStartMs()) +
+				L" ms, kicks=" + std::to_wstring(policy.Kicks()));
+		}
+
+		switch (decision.action)
+		{
+		case Action::Kick:
+		{
+			DebugLog(L"watchdog: streaming but silent for " + std::to_wstring(now - policy.EpisodeStartMs()) +
+				L" ms (jack=" + std::wstring(streaming.value_or(false) ? L"1" : L"0") + L" peak=" + std::to_wstring(*peak) +
+				L"), kick " + std::to_wstring(policy.Kicks()));
+			if (FAILED(binding->volume->SetMute(TRUE, nullptr)))
+			{
+				DebugLog(L"watchdog: could not mute the session");
+				binding.reset();
+				break;
+			}
+			DWORD muteWait = WAIT_FAILED;
+			{
+				// Unmute on every path, even if waiting throws.
+				auto unmute = wil::scope_exit([&] { LOG_IF_FAILED(binding->volume->SetMute(FALSE, nullptr)); });
+				muteWait = wait(WATCHDOG_KICK_MUTE_MS);
+			}
+			if (auto exit = WorkerExitFromWait(muteWait))
+			{
+				return *exit;
+			}
+			if (auto exit = WorkerExitFromWait(wait(WATCHDOG_KICK_SETTLE_MS)))
+			{
+				return *exit;
+			}
+			break;
+		}
+		case Action::Reopen:
+			DebugLog(L"watchdog: still silent after kicks, reopening the connection");
+			return APC_E_AUDIO_STALLED;
+		case Action::GiveUp:
+			DebugLog(L"watchdog: still silent after kicks; reopened recently, giving up for this stream");
+			break;
+		case Action::None:
+			break;
+		}
+	}
+}
+
+int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid, bool allowReopen)
 {
 	HRESULT result = E_FAIL;
 
@@ -268,51 +338,16 @@ int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName
 
 		if (opened)
 		{
-			// 端點驗證放最前面：驗證不過就不要回報連線成功，上層才會走重試，
-			// 使用者看到的是「失敗」而不是一條不會出聲的假連線。
-			// 從 deviceId 抓 12 位 MAC（BTHENUM 介面 id 的 _C00000000 之前那段）
-			std::wstring deviceMac;
-			{
-				const auto sep = deviceId.find(L"_C00000000");
-				if (sep != std::wstring::npos && sep >= 12)
-					deviceMac = deviceId.substr(sep - 12, 12);
-				std::transform(deviceMac.begin(), deviceMac.end(), deviceMac.begin(), towlower);
-			}
-
-#if APC_VERIFY_A2DP_ENDPOINT
-			if (!deviceMac.empty() && !WaitForA2dpEndpointActive(deviceMac, 30000))
-			{
-				DebugLog(L"worker: endpoint NOT active -> APC_E_ENDPOINT_NOT_ACTIVE");
-				result = LOG_HR(APC_E_ENDPOINT_NOT_ACTIVE);
-				opened = false; // 連線物件正常解構（等價於關閉），見下方說明
-			}
-#endif
-		}
-
-		if (opened)
-		{
 			// 通知父行程連線已開啟。在這之前結束都會被父行程視為連線失敗。
 			SetEvent(connectedEvent.get());
 
 			// 三種結束理由：連線被關閉、父行程要求停止、父行程消失了。
+			// Plus a fourth: the audio watchdog gave up on a stalled sink and asks for a reopen.
 			HANDLE handles[3] = { closedHandle, stopEvent.get(), parentProcess.get() };
 			const DWORD handleCount = parentProcess ? 3 : 2;
-			const DWORD waitResult = WaitForMultipleObjects(handleCount, handles, FALSE, INFINITE);
-			switch (waitResult)
-			{
-			case WAIT_OBJECT_0:
-				result = APC_S_REMOTE_CLOSED;
-				break;
-			case WAIT_OBJECT_0 + 1:
-				result = APC_S_STOPPED;
-				break;
-			case WAIT_OBJECT_0 + 2:
-				result = APC_S_PARENT_GONE;
-				break;
-			default:
-				result = LOG_HR(HRESULT_FROM_WIN32(GetLastError()));
-				break;
-			}
+			result = WatchAudioStream(deviceId, allowReopen, [&](DWORD timeoutMs) {
+				return WaitForMultipleObjects(handleCount, handles, FALSE, timeoutMs);
+				});
 		}
 
 		/* 這裡什麼都不用做，讓 connection 正常解構即可。
@@ -376,6 +411,11 @@ void CALLBACK OnWorkerStopTimeout(PVOID parameter, BOOLEAN timerOrWaitFired)
 
 bool LaunchWorker(const std::wstring& deviceId, uint64_t token)
 {
+	// A device reopened for silence a moment ago gets no second automatic reopen.
+	const auto lastStallReopen = g_lastStallReopen.find(deviceId);
+	const bool allowReopen = lastStallReopen == g_lastStallReopen.end() ||
+		GetTickCount64() - lastStallReopen->second >= STALL_REOPEN_COOLDOWN_MS;
+
 	auto context = std::make_unique<WorkerContext>();
 	context->deviceId = deviceId;
 	context->token = token;
@@ -396,7 +436,8 @@ bool LaunchWorker(const std::wstring& deviceId, uint64_t token)
 	// 帶上自己的 PID，讓 worker 能盯著父行程、在父行程消失時自行退出。
 	auto commandLine = L"\"" + GetModuleFsPath(g_hInst).wstring() + L"\" --worker \"" + deviceId +
 		L"\" --stopEvent \"" + stopName + L"\" --connectedEvent \"" + connectedName +
-		L"\" --parentPid " + std::to_wstring(GetCurrentProcessId());
+		L"\" --parentPid " + std::to_wstring(GetCurrentProcessId()) +
+		L" --allowReopen " + (allowReopen ? L"1" : L"0");
 
 	STARTUPINFOW startupInfo = { sizeof(startupInfo) };
 	PROCESS_INFORMATION processInfo = {};
@@ -451,6 +492,25 @@ void DestroyWorker(uint64_t token)
 	g_workers.erase(it);
 }
 
+// Tearing down one connection closes the system's single A2DP sink, so every other device
+// connected right now is about to be dropped too. Register them so WM_WORKEREXITED can tell
+// "dropped because of this" from "went out of range" (see g_cascadeCandidates).
+void MarkCascadeCandidates(const std::wstring& closingDeviceId)
+{
+	const auto now = GetTickCount64();
+	for (auto iter = g_cascadeCandidates.begin(); iter != g_cascadeCandidates.end();)
+	{
+		iter = iter->second <= now ? g_cascadeCandidates.erase(iter) : std::next(iter);
+	}
+	for (const auto& other : g_audioPlaybackConnections)
+	{
+		if (other.first != closingDeviceId && other.second.state == ConnectionState::Connected)
+		{
+			g_cascadeCandidates[other.first] = now + CASCADE_WINDOW_MS;
+		}
+	}
+}
+
 // worker 的結束碼就是一個 HRESULT。已知原因給友善訊息，其餘一律把系統的
 // 錯誤描述和原始碼值一起顯示出來，使用者才看得出是「裝置已被占用」還是別的問題。
 // 只在 UI 執行緒呼叫。
@@ -469,9 +529,6 @@ std::wstring FormatWorkerError(DWORD exitCode)
 		return _(L"The operation was denied by the system");
 	case APC_E_CREATE_FAILED:
 		return _(L"Unknown error");
-	case APC_E_ENDPOINT_NOT_ACTIVE:
-		// TODO(translate): 「音频端点未就绪」。翻译条目待 PR #14 的翻译管线落地后补。
-		return _(L"Connected, but the audio endpoint is not ready");
 	default:
 		break;
 	}
@@ -630,7 +687,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 		{
 			parentPid = static_cast<DWORD>(wcstoul(parentPidText.c_str(), nullptr, 10));
 		}
-		return RunWorkerProcess(workerDeviceId, stopEventName, connectedEventName, parentPid);
+		// --allowReopen 0: the parent reopened this device for silence a moment ago, so the
+		// audio watchdog must not ask for another reopen (no reconnect loop).
+		std::wstring allowReopenText;
+		const bool allowReopen = !TryGetArgValue(L"--allowReopen", allowReopenText) || allowReopenText != L"0";
+		return RunWorkerProcess(workerDeviceId, stopEventName, connectedEventName, parentPid, allowReopen);
 	}
 
 	/* --show：請已經在執行的實例叫出選單，然後自己退出。必須擋在單一實例檢查之前，
@@ -752,6 +813,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 
 	g_nid.hWnd = g_niid.hWnd = g_hWnd;
 	wcscpy_s(g_nid.szTip, _(L"AudioPlaybackConnector"));
+#ifdef APC_BUILD_TAG
+	// Local test builds carry a visible label so they cannot be mistaken for a release.
+#define APC_WIDEN2(x) L##x
+#define APC_WIDEN(x) APC_WIDEN2(x)
+#define APC_STRINGIZE2(x) #x
+#define APC_STRINGIZE(x) APC_STRINGIZE2(x)
+	wcscat_s(g_nid.szTip, L" [" APC_WIDEN(APC_STRINGIZE(APC_BUILD_TAG)) L"]");
+#endif
 	UpdateNotifyIcon();
 
 	WM_TASKBAR_CREATED = RegisterWindowMessageW(L"TaskbarCreated");
@@ -932,18 +1001,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			// 拆掉這條連線會把系統唯一的 A2DP sink 一起關掉，此刻還連著的其他裝置
 			// 會在接下來幾秒內被連帶斷開。把它們逐一登記起來，WM_WORKEREXITED
 			// 才分得出「被這次操作連累的」和「自己走遠的」。
-			const auto now = GetTickCount64();
-			for (auto iter = g_cascadeCandidates.begin(); iter != g_cascadeCandidates.end();)
-			{
-				iter = iter->second <= now ? g_cascadeCandidates.erase(iter) : std::next(iter);
-			}
-			for (const auto& other : g_audioPlaybackConnections)
-			{
-				if (other.first != it->first && other.second.state == ConnectionState::Connected)
-				{
-					g_cascadeCandidates[other.first] = now + CASCADE_WINDOW_MS;
-				}
-			}
+			MarkCascadeCandidates(it->first);
 
 			auto worker = g_workers.find(it->second.token);
 			if (worker != g_workers.end())
@@ -1028,15 +1086,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
 		if (state == ConnectionState::Connecting)
 		{
-			/* 兩種「不是使用者的錯」的暫時性失敗——worker 在開啟途中被系統打斷崩潰
-			*  (0xC0000005)、或端點沒跟著激活 (APC_E_ENDPOINT_NOT_ACTIVE)——自動再試
-			*  兩次再投降。實測同一個中斷場景下一次會崩、下一次又開得起來，重試確實
-			*  有機會直接過；端點楔死時重試救不了，但兩次之後會停下來顯示可重試的
-			*  錯誤，不會無限循環。 */
+			/* worker 在開啟途中被系統打斷崩潰 (0xC0000005) 是暫時性的：實測同一個
+			*  中斷場景下一次會崩、下一次又開得起來。自動再試兩次再投降，不會無限循環。 */
 			DebugLog(L"WM_WORKEREXITED: state=" + std::to_wstring(static_cast<int>(state)) +
-			L" exit=" + Hex32(exitCode));
-		const bool retriable = exitCode == 0xC0000005 ||
-				static_cast<HRESULT>(exitCode) == APC_E_ENDPOINT_NOT_ACTIVE;
+				L" exit=" + Hex32(exitCode));
+			const bool retriable = exitCode == 0xC0000005;
 			// 上面已經把 g_audioPlaybackConnections 的項目 erase 掉了（it 已失效），
 			// 這裡不能再碰容器，只排程重試。
 			auto& attempts = g_connectAttempts[deviceId]; // 這個 map 沒被 erase，安全
@@ -1044,10 +1098,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 			{
 				++attempts;
 				g_pendingAutoReconnect.push_back({ deviceId, device });
-				// 端點激活（或系統收拾上一條連線）需要時間，實測 2.5s 的立即重試
-				// 大概率還在楔住窗口裡，拉長到 10s 再試。
-				SetTimer(hWnd, TIMER_AUTORECONNECT,
-					static_cast<HRESULT>(exitCode) == APC_E_ENDPOINT_NOT_ACTIVE ? 10000 : AUTORECONNECT_DELAY_MS, nullptr);
+				SetTimer(hWnd, TIMER_AUTORECONNECT, AUTORECONNECT_DELAY_MS, nullptr);
 				SetDisplayStatusSafe(device, _(L"Connecting"), DevicePickerDisplayStatusOptions::ShowProgress);
 				UpdateNotifyIcon();
 				break;
@@ -1055,6 +1106,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
 			SetDisplayStatusSafe(device, FormatWorkerError(exitCode), DevicePickerDisplayStatusOptions::ShowRetryButton);
 			QueueAutoReconnect(hWnd, deviceId, device);
+		}
+		else if (state == ConnectionState::Connected && static_cast<HRESULT>(exitCode) == APC_E_AUDIO_STALLED)
+		{
+			// The watchdog found the sink silent while the phone streamed and closed the
+			// connection to open it again. Closing took the system's single A2DP sink down, so
+			// other connected devices are about to drop too: bring them back as for a user
+			// disconnect. The worker launched next is told not to reopen again for a while.
+			DebugLog(L"WM_WORKEREXITED: audio stalled, reopening " + deviceId);
+			g_lastStallReopen[deviceId] = GetTickCount64();
+			MarkCascadeCandidates(deviceId);
+			g_pendingAutoReconnect.push_back({ deviceId, device });
+			SetTimer(hWnd, TIMER_AUTORECONNECT, AUTORECONNECT_DELAY_MS, nullptr);
+			SetDisplayStatusSafe(device, _(L"Reconnecting"), DevicePickerDisplayStatusOptions::ShowProgress);
 		}
 		else if (state == ConnectionState::Connected && static_cast<HRESULT>(exitCode) != APC_S_STOPPED)
 		{

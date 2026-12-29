@@ -64,7 +64,7 @@
    （02:22 崩溃后 02:23 同场景的开启就成功了）；对"卡住"变体重试会正确地
    以错误收场，不再无限循环。
 3. `g_connectAttempts`：每设备连续暂时性失败计数，连接成功即清零。
-4. 研究用日志（`SettingsUtil.hpp` 的 `DebugLog`，%TEMP%pc_debug.log）与
+4. 研究用日志（`SettingsUtil.hpp` 的 `DebugLog`，%TEMP%\apc_debug.log）与
    探针工具（`tools/probe`）。合入主线前可整体拿掉。
 
 ## 给用户的验证方法
@@ -101,3 +101,39 @@
 4. 无线电级中断（实验室重现手法）造成的卡住仍然顽固：崩溃与 UNPLUGGED 反复出现，
    手机侧 `svc bluetooth disable/enable` 也清不掉。真实"走远"场景较温和，
    重试即可恢复（用户实测第 2 次有声音）。
+
+## 2026-12-08 update: root cause on Windows 11 26200 and the fix (iPhone)
+
+Measured live on the stalled state (iPhone, default output SteelSeries Sonar):
+
+- The A2DP SNK capture endpoint is **active** but hidden from `IMMDeviceEnumerator::EnumAudioEndpoints`
+  and from `DeviceInformation` enumeration. That is why the endpoint check above never found it
+  (it was compiled out in 8860e13). It opens fine by id: `GetDevice("{0.0.1.00000000}.{GUID}")`.
+- The audio service plays it through a loopback session owned by `svchost` on the default render
+  device, whose identifier ends in `%b{endpoint GUID}`.
+- Stalled: endpoint active, session active and not muted, the bridge pin's KS jack reports the
+  phone streaming (`IKsJackDescription::IsConnected = 1`), and the capture peak is exactly 0.
+  Not Sonar, not a volume, not a mute. Session state stays Active in every case, so it is useless
+  as a signal.
+- The jack must be read from freshly activated topology objects each time; a cached
+  `IKsJackDescription` keeps its first value.
+- iOS keeps streaming silence for ~2-10 s after a pause, then suspends (jack 0). A healthy start
+  brings audio under 1 s after the jack goes to 1.
+- **One mute/unmute of the loopback session (1 s) restored audio within ~1 s, without reconnecting**
+  (02:08 on 2026-12-08, confirmed by ear). A reconnect also restores it.
+- The stall happened on a first connection with the old build too, not only after interruptions.
+
+Same bug and same repair as N0ahTM/AudioPlaybackConnector2 issue #1 / PR #37 (driver trace there:
+`BthA2dp.sys` receives the packets but the capture pin does not hand them to the engine).
+
+Fix: `WatchAudioStream` in the worker plus `AudioStallPolicy.hpp` (pure, unit tested in `tests/`).
+A streaming episode that delivers no audio for 1 s (sampled every 250 ms) gets a kick, a second one 10 s later, then a
+reopen (`APC_E_AUDIO_STALLED`, at most once per 2 min per device); pauses are never touched
+because silence after audio in the same episode is content. The `APC_E_ENDPOINT_NOT_ACTIVE` check
+and its retries are removed.
+
+Three weeks of daily use (log read on 2026-12-29, 339 streaming episodes): 268 had audio within
+1.05 s without a repair, 30 were silent and got audio after a kick in the same episode (mostly
+logged at ~3.8 s, an upper bound: nothing is sampled during the 2.5 s of a kick), 35 were kicked
+and ended without audio (unexplained: the phone may have streamed silence), 6 ended too early to
+tell. The watchdog reopened the connection 5 times and gave up 4 times.

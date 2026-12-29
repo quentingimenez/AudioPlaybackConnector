@@ -30,6 +30,12 @@
 #include <shobjidl_core.h>
 #include <d2d1_3.h>
 #include <shlwapi.h>
+// Core Audio, for the stalled-audio watchdog (AudioStreamWatchdog.hpp). Included here, before
+// C++/WinRT and its using-directives, so IUnknown is not ambiguous in these headers.
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <endpointvolume.h>
+#include <devicetopology.h>
 
 // C++ RunTime Header Files
 #include <cstdlib>
@@ -51,6 +57,7 @@
 #include <wil/common.h>
 #include <wil/result.h>
 #include <wil/cppwinrt.h>
+#include <wil/com.h>
 
 // C++/WinRT
 // Fixes warning C4002: too many arguments for function-like macro invocation 'GetCurrentTime'

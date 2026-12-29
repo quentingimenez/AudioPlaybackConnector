@@ -8,6 +8,14 @@
     </ClCompile>
   </ItemDefinitionGroup>
 
+  <!-- Optional label for a local test build, shown in the tray tooltip:
+       msbuild ... -p:ApcBuildTag=fix-silence  (letters, digits, '-' and '_' only). -->
+  <ItemDefinitionGroup Condition="'$(ApcBuildTag)'!=''">
+    <ClCompile>
+      <PreprocessorDefinitions>APC_BUILD_TAG=$(ApcBuildTag);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <Link>
       <!-- Explicitly enable common linker mitigations. -->

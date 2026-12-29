@@ -38,33 +38,15 @@ jobs:
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (!(Test-Path $vswhere)) { throw "vswhere.exe not found" }
 
-      - name: Regenerate translation resources
+      - name: Install translation tooling
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          pip install -r translate/requirements.txt
-          python translate/build_translations.py --check
-          python translate/build_translations.py
+        run: pip install -r translate/requirements.txt
 
-      - name: Restore NuGet packages
+      # One command replays the whole check locally and here: translations, NuGet restore,
+      # Release x64 build, unit tests.
+      - name: Verify
         shell: pwsh
-        run: nuget restore AudioPlaybackConnector.sln -NonInteractive
-
-      - name: Locate MSBuild
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $msbuildPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
-          if (-not $msbuildPath) { throw "MSBuild.exe not found" }
-          "MSBUILD_PATH=$msbuildPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Build x64 Release
-        shell: pwsh
-        run: |
-          & "$env:MSBUILD_PATH" AudioPlaybackConnector.sln `
-            -p:Configuration=Release `
-            -p:Platform=x64
+        run: ./tools/verify.ps1
 
       - name: Generate checksum
         shell: pwsh
