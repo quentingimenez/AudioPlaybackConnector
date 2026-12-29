@@ -352,6 +352,8 @@
     <ClInclude Include="resource.h" />
     <ClInclude Include="SettingsUtil.hpp" />
     <ClInclude Include="targetver.h" />
+    <ClInclude Include="AudioStallPolicy.hpp" />
+    <ClInclude Include="AudioStreamWatchdog.hpp" />
     <ClInclude Include="Util.hpp" />
   </ItemGroup>
   <ItemGroup>

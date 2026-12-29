@@ -30,6 +30,12 @@
     <ClInclude Include="SettingsUtil.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="AudioStallPolicy.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="AudioStreamWatchdog.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Util.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>

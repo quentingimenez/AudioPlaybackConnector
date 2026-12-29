@@ -93,12 +93,11 @@ constexpr HRESULT APC_S_PARENT_GONE = static_cast<HRESULT>(0x20000003);  // 父�
 constexpr HRESULT APC_E_CREATE_FAILED = static_cast<HRESULT>(0xA0000001);     // TryCreateFromId 回傳 null
 constexpr HRESULT APC_E_REQUEST_TIMED_OUT = static_cast<HRESULT>(0xA0000002);
 constexpr HRESULT APC_E_DENIED_BY_SYSTEM = static_cast<HRESULT>(0xA0000003);
-// 藍牙被系統中斷（無線電開關、睡眠喚醒、裝置走遠後系統回收傳輸）之後，OpenAsync 可能
-// 回報 Success，但 A2DP SNK 音訊端點沒有跟著激活（裝置管理員裡停留在「未插入」）。
-// 使用者的感受就是「連上了卻沒有聲音」。worker 在開啟成功後驗證端點，驗證不過就帶這個
-// 碼退出，讓上層走重試與明確的錯誤提示，而不是呈現一條假的連線。
-// 見 docs/research/2026-09-12-bt-interrupt-no-sound.md。
-constexpr HRESULT APC_E_ENDPOINT_NOT_ACTIVE = static_cast<HRESULT>(0xA0000004);
+// The connection was open but its sink received no audio while the phone streamed, and the
+// watchdog's session kicks did not bring it back (WatchAudioStream). The parent opens the
+// connection again. 0xA0000004 was the removed APC_E_ENDPOINT_NOT_ACTIVE: not reused.
+// See docs/research/2026-09-12-bt-interrupt-no-sound.md.
+constexpr HRESULT APC_E_AUDIO_STALLED = static_cast<HRESULT>(0xA0000005);
 
 // RegisterWaitForSingleObject 取得的 handle 不是用 CloseHandle 釋放的，wil 也只包了
 // 新版 threadpool 的 PTP_WAIT，所以這裡自己補一個。UnregisterWaitEx 一定要傳
@@ -190,6 +189,19 @@ constexpr uint64_t CASCADE_WINDOW_MS = 10000;
 // 等 sink 拆乾淨再重連，太快接上去會直接失敗。這個值同樣取自上述專案的實測值。
 constexpr UINT_PTR TIMER_AUTORECONNECT = 1;
 constexpr UINT AUTORECONNECT_DELAY_MS = 2500;
+
+// Audio watchdog in the worker (WatchAudioStream, AudioStallPolicy.hpp).
+constexpr DWORD WATCHDOG_SAMPLE_MS = 250;
+// Streaming with no audio for this long is a stall. A healthy start brings audio well under 1 s
+// after the jack reports streaming (measured with an iPhone); every millisecond here is heard
+// as delay when the stall hits, since the kick only restores audio ~1 s after it starts.
+constexpr uint64_t WATCHDOG_SILENCE_TO_KICK_MS = 1000;
+constexpr uint64_t WATCHDOG_BIND_RETRY_MS = 2000;
+constexpr DWORD WATCHDOG_KICK_MUTE_MS = 1000;   // the pin needs ~0.7 s to reach PAUSE
+constexpr DWORD WATCHDOG_KICK_SETTLE_MS = 1500;
+// A device reopened for silence gets no second automatic reopen within this time.
+constexpr uint64_t STALL_REOPEN_COOLDOWN_MS = 120000;
+std::unordered_map<std::wstring, uint64_t> g_lastStallReopen; // deviceId -> GetTickCount64()
 // 待重连队列：带 DeviceInformation，解析失败时 UI 才能给出可重试的错误显示
 struct PendingReconnect
 {
