@@ -5,6 +5,10 @@
 // Background (docs/research/2026-09-12-bt-interrupt-no-sound.md): on Windows 11 the Bluetooth
 // driver can keep the capture pin running while handing no samples to the audio engine. The
 // phone streams, the connection looks fine, and nothing is heard.
+//
+// An open stream does not mean that the phone is playing: an iPhone often opens it right after
+// the connection and sends silence, even locked. That looks exactly like a stall, so the only
+// repair is one that an idle phone does not notice: a mute, never a reconnection.
 
 #include <cstdint>
 #include <cwctype>
@@ -17,20 +21,18 @@ namespace apc::stall
 	struct Config
 	{
 		float peakThreshold = 0.00001F;   // capture peak above this counts as audio
-		// Streaming without any audio for this long = stalled. A healthy start brings audio
+		// An open stream without any audio for this long may be stalled. A healthy start brings audio
 		// ~170 ms after the jack (iPhone); a kick on a slower start only costs ~0.2 s of silence.
 		uint64_t silenceToKickMs = 350;
 		uint64_t kickGapMs = 500;         // minimum time between two kicks (audio returns ~175 ms after one)
-		uint64_t reopenGapMs = 10000;     // minimum time between the last kick and a reopen
-		int maxKicks = 2;                 // session mute/unmute kicks before reopening
+		int maxKicks = 2;                 // session mute/unmute kicks, then the stream is left alone
 		uint64_t quietResetMs = 30000;    // a stop this long is a real pause: repairs start over
-		bool reopenAllowed = true;        // false when the parent reopened this device recently
 	};
 
 	struct Sample
 	{
 		uint64_t nowMs = 0;
-		std::optional<bool> streaming;  // jack state of the bridge pin; nullopt if unreadable
+		std::optional<bool> streamOpen; // jack state of the bridge pin; nullopt if unreadable
 		float peak = 0.0F;              // capture endpoint peak
 		bool userMuted = false;         // the loopback session was muted by someone else
 	};
@@ -38,15 +40,13 @@ namespace apc::stall
 	enum class Action
 	{
 		None,
-		Kick,    // mute then unmute the loopback session
-		Reopen,  // close the connection and let the parent open it again
-		GiveUp,  // nothing more to try in this streaming episode
+		Kick,  // mute then unmute the loopback session
 	};
 
 	struct Decision
 	{
 		Action action = Action::None;
-		bool episodeStarted = false;  // the phone started streaming
+		bool episodeStarted = false;  // the phone opened its stream
 		bool audioArrived = false;    // first audio of this episode
 		bool fullHold = false;        // Kick: hold the mute for its full length
 	};
@@ -68,7 +68,7 @@ namespace apc::stall
 		// The kick returned by the last Observe is over: gaps count from here.
 		void KickFinished(uint64_t nowMs);
 
-		// Audio flowed in the current streaming episode.
+		// Audio flowed since the phone opened its stream.
 		bool HeardAudio() const;
 		int Kicks() const;
 		uint64_t EpisodeStartMs() const;
@@ -78,7 +78,6 @@ namespace apc::stall
 		Config m_config;
 		bool m_inEpisode = false;
 		bool m_heardAudio = false;
-		bool m_done = false;  // reopen or give-up already decided in this episode
 		int m_kicks = 0;
 		uint64_t m_episodeStartMs = 0;
 		uint64_t m_silentSinceMs = 0;
@@ -92,9 +91,9 @@ namespace apc::stall
 	{
 		Decision decision;
 
-		// An unreadable jack or a source that stopped streaming ends the episode: a
-		// paused or suspended phone is never repaired.
-		if (!sample.streaming.value_or(false))
+		// An unreadable jack or a closed stream ends the episode: a suspended phone is never
+		// repaired.
+		if (!sample.streamOpen.value_or(false))
 		{
 			if (m_inEpisode)
 			{
@@ -112,7 +111,6 @@ namespace apc::stall
 			if (m_heardAudio || sample.nowMs - m_stoppedAtMs >= m_config.quietResetMs)
 			{
 				m_kicks = 0;
-				m_done = false;
 			}
 			m_inEpisode = true;
 			m_episodeStartMs = sample.nowMs;
@@ -130,7 +128,7 @@ namespace apc::stall
 			return decision;
 		}
 
-		if (m_heardAudio || m_done)
+		if (m_heardAudio || m_kicks >= m_config.maxKicks)
 		{
 			return decision;
 		}
@@ -146,25 +144,16 @@ namespace apc::stall
 		{
 			return decision;
 		}
-		const auto gapMs = m_kicks < m_config.maxKicks ? m_config.kickGapMs : m_config.reopenGapMs;
-		if (m_kicks > 0 && sample.nowMs - m_lastKickMs < gapMs)
+		if (m_kicks > 0 && sample.nowMs - m_lastKickMs < m_config.kickGapMs)
 		{
 			return decision;
 		}
 
-		if (m_kicks < m_config.maxKicks)
-		{
-			++m_kicks;
-			m_lastKickMs = sample.nowMs;
-			decision.action = Action::Kick;
-			// The first kick is as short as possible; if it did not help, hold the next ones.
-			decision.fullHold = m_kicks > 1;
-		}
-		else
-		{
-			m_done = true;
-			decision.action = m_config.reopenAllowed ? Action::Reopen : Action::GiveUp;
-		}
+		++m_kicks;
+		m_lastKickMs = sample.nowMs;
+		decision.action = Action::Kick;
+		// The first kick is as short as possible; if it did not help, hold the next ones.
+		decision.fullHold = m_kicks > 1;
 		return decision;
 	}
 

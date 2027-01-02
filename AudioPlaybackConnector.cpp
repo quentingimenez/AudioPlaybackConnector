@@ -27,7 +27,7 @@ void SetDisplayStatusSafe(const DeviceInformation& device, std::wstring_view sta
 std::wstring FormatWorkerError(DWORD exitCode);
 size_t CountConnected();
 bool TryGetArgValue(PCWSTR name, std::wstring& value);
-int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid, bool allowReopen);
+int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid);
 bool LaunchWorker(const std::wstring& deviceId, uint64_t token);
 void DestroyWorker(uint64_t token);
 void MarkCascadeCandidates(const std::wstring& closingDeviceId);
@@ -163,15 +163,13 @@ std::optional<HRESULT> WorkerExitFromWait(DWORD waitResult)
 *  engine (seen after the iPhone slept a long time or went out of range): the phone streams,
 *  every UI says connected, nothing is heard. AudioStallPolicy decides from the jack state and
 *  the capture peak; a kick mutes then unmutes the audio service's loopback session, which
-*  restarts the pin; if that does not help, the worker exits with APC_E_AUDIO_STALLED and the
-*  parent opens the connection again. See docs/research/2026-09-12-bt-interrupt-no-sound.md. */
+*  restarts the pin. An idle phone with an open stream looks the same, so the connection itself is
+*  never touched. See docs/research/2026-09-12-bt-interrupt-no-sound.md. */
 template <typename Wait>
-HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::ConnectionTrace& trace, Wait&& wait)
+HRESULT WatchAudioStream(std::wstring_view deviceId, apc::ConnectionTrace& trace, Wait&& wait)
 {
 	using namespace apc::stall;
-	Config config;
-	config.reopenAllowed = allowReopen;
-	Policy policy(config);
+	Policy policy;
 	std::optional<Binding> binding;
 	uint64_t nextBindMs = 0;
 	uint64_t unboundSinceMs = GetTickCount64();
@@ -209,13 +207,13 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::Conn
 			continue;
 		}
 
-		const auto streaming = ReadStreaming(binding->capture.get());
-		const Sample sample{ now, streaming, *peak, *muted };
+		const auto streamOpen = ReadStreamOpen(binding->capture.get());
+		const Sample sample{ now, streamOpen, *peak, *muted };
 		trace.Observe(sample);
 		const auto decision = policy.Observe(sample);
 		if (decision.episodeStarted)
 		{
-			DebugLog(L"watchdog: source started streaming");
+			DebugLog(L"watchdog: phone opened its audio stream");
 		}
 		if (decision.audioArrived)
 		{
@@ -227,8 +225,8 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::Conn
 		{
 		case Action::Kick:
 		{
-			DebugLog(L"watchdog: streaming but silent for " + std::to_wstring(now - policy.EpisodeStartMs()) +
-				L" ms (jack=" + std::wstring(streaming.value_or(false) ? L"1" : L"0") + L" peak=" + std::to_wstring(*peak) +
+			DebugLog(L"watchdog: stream open but silent for " + std::to_wstring(now - policy.EpisodeStartMs()) +
+				L" ms (jack=" + std::wstring(streamOpen.value_or(false) ? L"1" : L"0") + L" peak=" + std::to_wstring(*peak) +
 				L"), kick " + std::to_wstring(policy.Kicks()));
 			if (FAILED(binding->volume->SetMute(TRUE, nullptr)))
 			{
@@ -258,19 +256,13 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::Conn
 			DebugLog(L"watchdog: mute held " + std::to_wstring(heldMs) + L" ms, stream stopped=" + (stopped ? L"1" : L"0"));
 			break;
 		}
-		case Action::Reopen:
-			DebugLog(L"watchdog: still silent after kicks, reopening the connection");
-			return APC_E_AUDIO_STALLED;
-		case Action::GiveUp:
-			DebugLog(L"watchdog: still silent after kicks; reopened recently, giving up for this stream");
-			break;
 		case Action::None:
 			break;
 		}
 	}
 }
 
-int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid, bool allowReopen)
+int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName, std::wstring_view connectedEventName, DWORD parentPid)
 {
 	HRESULT result = E_FAIL;
 
@@ -351,11 +343,10 @@ int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName
 			SetEvent(connectedEvent.get());
 
 			// 三種結束理由：連線被關閉、父行程要求停止、父行程消失了。
-			// Plus a fourth: the audio watchdog gave up on a stalled sink and asks for a reopen.
 			HANDLE handles[3] = { closedHandle, stopEvent.get(), parentProcess.get() };
 			const DWORD handleCount = parentProcess ? 3 : 2;
 			apc::ConnectionTrace trace(GetTickCount64());
-			result = WatchAudioStream(deviceId, allowReopen, trace, [&](DWORD timeoutMs) {
+			result = WatchAudioStream(deviceId, trace, [&](DWORD timeoutMs) {
 				return WaitForMultipleObjects(handleCount, handles, FALSE, timeoutMs);
 				});
 			DebugLog(L"worker: connection ended: " + apc::ExitReason(static_cast<uint32_t>(result)) +
@@ -423,11 +414,6 @@ void CALLBACK OnWorkerStopTimeout(PVOID parameter, BOOLEAN timerOrWaitFired)
 
 bool LaunchWorker(const std::wstring& deviceId, uint64_t token)
 {
-	// A device reopened for silence a moment ago gets no second automatic reopen.
-	const auto lastStallReopen = g_lastStallReopen.find(deviceId);
-	const bool allowReopen = lastStallReopen == g_lastStallReopen.end() ||
-		GetTickCount64() - lastStallReopen->second >= STALL_REOPEN_COOLDOWN_MS;
-
 	auto context = std::make_unique<WorkerContext>();
 	context->deviceId = deviceId;
 	context->token = token;
@@ -448,8 +434,7 @@ bool LaunchWorker(const std::wstring& deviceId, uint64_t token)
 	// 帶上自己的 PID，讓 worker 能盯著父行程、在父行程消失時自行退出。
 	auto commandLine = L"\"" + GetModuleFsPath(g_hInst).wstring() + L"\" --worker \"" + deviceId +
 		L"\" --stopEvent \"" + stopName + L"\" --connectedEvent \"" + connectedName +
-		L"\" --parentPid " + std::to_wstring(GetCurrentProcessId()) +
-		L" --allowReopen " + (allowReopen ? L"1" : L"0");
+		L"\" --parentPid " + std::to_wstring(GetCurrentProcessId());
 
 	STARTUPINFOW startupInfo = { sizeof(startupInfo) };
 	PROCESS_INFORMATION processInfo = {};
@@ -699,11 +684,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 		{
 			parentPid = static_cast<DWORD>(wcstoul(parentPidText.c_str(), nullptr, 10));
 		}
-		// --allowReopen 0: the parent reopened this device for silence a moment ago, so the
-		// audio watchdog must not ask for another reopen (no reconnect loop).
-		std::wstring allowReopenText;
-		const bool allowReopen = !TryGetArgValue(L"--allowReopen", allowReopenText) || allowReopenText != L"0";
-		return RunWorkerProcess(workerDeviceId, stopEventName, connectedEventName, parentPid, allowReopen);
+		return RunWorkerProcess(workerDeviceId, stopEventName, connectedEventName, parentPid);
 	}
 
 	/* --show：請已經在執行的實例叫出選單，然後自己退出。必須擋在單一實例檢查之前，
@@ -1122,19 +1103,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 
 			SetDisplayStatusSafe(device, FormatWorkerError(exitCode), DevicePickerDisplayStatusOptions::ShowRetryButton);
 			QueueAutoReconnect(hWnd, deviceId, device);
-		}
-		else if (state == ConnectionState::Connected && static_cast<HRESULT>(exitCode) == APC_E_AUDIO_STALLED)
-		{
-			// The watchdog found the sink silent while the phone streamed and closed the
-			// connection to open it again. Closing took the system's single A2DP sink down, so
-			// other connected devices are about to drop too: bring them back as for a user
-			// disconnect. The worker launched next is told not to reopen again for a while.
-			DebugLog(L"WM_WORKEREXITED: audio stalled, reopening " + deviceId);
-			g_lastStallReopen[deviceId] = GetTickCount64();
-			MarkCascadeCandidates(deviceId);
-			g_pendingAutoReconnect.push_back({ deviceId, device });
-			SetTimer(hWnd, TIMER_AUTORECONNECT, AUTORECONNECT_DELAY_MS, nullptr);
-			SetDisplayStatusSafe(device, _(L"Reconnecting"), DevicePickerDisplayStatusOptions::ShowProgress);
 		}
 		else if (state == ConnectionState::Connected && static_cast<HRESULT>(exitCode) != APC_S_STOPPED)
 		{

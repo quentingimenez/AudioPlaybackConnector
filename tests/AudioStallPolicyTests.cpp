@@ -34,7 +34,6 @@ namespace
 		Config config;
 		config.silenceToKickMs = 3000;
 		config.kickGapMs = 10000;
-		config.reopenGapMs = 10000;
 		return config;
 	}
 
@@ -46,12 +45,12 @@ namespace
 		Decision decision;
 	};
 
-	std::vector<Step> Run(Policy& policy, uint64_t fromMs, uint64_t toMs, std::optional<bool> streaming, float peak, bool userMuted = false)
+	std::vector<Step> Run(Policy& policy, uint64_t fromMs, uint64_t toMs, std::optional<bool> streamOpen, float peak, bool userMuted = false)
 	{
 		std::vector<Step> steps;
 		for (uint64_t t = fromMs; t < toMs; t += 500)
 		{
-			const auto decision = policy.Observe({ t, streaming, peak, userMuted });
+			const auto decision = policy.Observe({ t, streamOpen, peak, userMuted });
 			if (decision.action != Action::None || decision.episodeStarted || decision.audioArrived)
 			{
 				steps.push_back({ t, decision });
@@ -81,7 +80,7 @@ namespace
 
 	void PauseWithSilentTailNeverRepairs()
 	{
-		// iOS keeps streaming silence for several seconds after a pause, then suspends.
+		// iOS keeps sending silence for several seconds after a pause, then suspends.
 		Policy policy(SlowConfig());
 		auto steps = Run(policy, 0, 10000, true, Loud);
 		auto tail = Run(policy, 10000, 25000, true, Silent);
@@ -123,33 +122,26 @@ namespace
 		CHECK(policy.Kicks() == 2);
 	}
 
-	void ReopenAfterTwoFailedKicks()
+	void TwoKicksThenTheConnectionIsLeftAlone()
 	{
+		// An idle phone with an open stream looks exactly like a stall: nothing more is tried.
 		Policy policy(SlowConfig());
-		auto actions = Actions(Run(policy, 0, 24000, true, Silent));
-		CHECK(actions.size() == 3);
-		CHECK(actions.size() == 3 && actions[0].decision.action == Action::Kick);
-		CHECK(actions.size() == 3 && actions[1].decision.action == Action::Kick);
-		CHECK(actions.size() == 3 && actions[2].decision.action == Action::Reopen);
-		CHECK(actions.size() == 3 && actions[2].atMs == 23000);
+		auto actions = Actions(Run(policy, 0, 600000, true, Silent));
+		CHECK(actions.size() == 2);
+		CHECK(actions.size() == 2 && actions[0].decision.action == Action::Kick && actions[0].atMs == 3000);
+		CHECK(actions.size() == 2 && actions[1].decision.action == Action::Kick && actions[1].atMs == 13000);
 	}
 
-	void GiveUpOnceWhenReopenNotAllowed()
+	void ShippedTimingsLeaveAnIdlePhoneAlone()
 	{
-		Config config = SlowConfig();
-		config.reopenAllowed = false;
-		Policy policy(config);
-		auto actions = Actions(Run(policy, 0, 120000, true, Silent));
-		CHECK(actions.size() == 3);
-		CHECK(actions.size() == 3 && actions[2].decision.action == Action::GiveUp);
-	}
-
-	void NothingAfterReopen()
-	{
-		Policy policy(SlowConfig());
-		auto actions = Actions(Run(policy, 0, 120000, true, Silent));
-		CHECK(actions.size() == 3);
-		CHECK(!actions.empty() && actions.back().decision.action == Action::Reopen);
+		// A locked iPhone can open its stream on connection and send only silence.
+		Policy policy;
+		int actions = 0;
+		for (uint64_t t = 1000; t < 601000; t += 50)
+		{
+			actions += policy.Observe({ t, true, Silent, false }).action != Action::None ? 1 : 0;
+		}
+		CHECK(actions == 2);
 	}
 
 	void AudioAfterKickStopsRepairs()
@@ -173,7 +165,7 @@ namespace
 		Policy policy(SlowConfig());
 		Run(policy, 0, 2500, true, Silent);
 		Run(policy, 2500, 3500, std::nullopt, Silent);
-		// streaming again: a new episode, so the 3 s count restarts
+		// stream open again: a new episode, so the 3 s count restarts
 		auto actions = Actions(Run(policy, 3500, 6000, true, Silent));
 		CHECK(actions.empty());
 	}
@@ -234,17 +226,14 @@ namespace
 		Run(policy, 0, 3500, true, Silent);         // kick 1 at 3000
 		Run(policy, 3500, 4500, false, Silent);     // jack drops briefly
 		auto actions = Actions(Run(policy, 4500, 24000, true, Silent));
-		CHECK(actions.size() == 2);
-		CHECK(actions.size() == 2 && actions[0].decision.action == Action::Kick && actions[0].atMs == 13000);
-		CHECK(actions.size() == 2 && actions[1].decision.action == Action::Reopen);
+		CHECK(actions.size() == 1);
+		CHECK(actions.size() == 1 && actions[0].decision.action == Action::Kick && actions[0].atMs == 13000);
 	}
 
-	void JackFlapAfterReopenStaysQuiet()
+	void JackFlapAfterTheLastKickStaysQuiet()
 	{
-		Config config = SlowConfig();
-		config.reopenAllowed = false;
-		Policy policy(config);
-		Run(policy, 0, 24000, true, Silent);        // kick, kick, give up
+		Policy policy(SlowConfig());
+		Run(policy, 0, 24000, true, Silent);        // kick, kick
 		Run(policy, 24000, 25000, std::nullopt, Silent);
 		CHECK(Actions(Run(policy, 25000, 60000, true, Silent)).empty());
 	}
@@ -317,16 +306,14 @@ namespace
 		Run(policy, t0, t0 + 3500, true, Silent);
 		Run(policy, t0 + 3500, t0 + 4500, false, Silent);
 		auto actions = Actions(Run(policy, t0 + 4500, t0 + 24000, true, Silent));
-		CHECK(actions.size() == 2);
-		CHECK(actions.size() == 2 && actions[0].atMs == t0 + 13000);
+		CHECK(actions.size() == 1);
+		CHECK(actions.size() == 1 && actions[0].atMs == t0 + 13000);
 	}
 
-	void GiveUpIsReArmedAfterARealPause()
+	void KicksAreReArmedAfterARealPause()
 	{
-		Config config = SlowConfig();
-		config.reopenAllowed = false;
-		Policy policy(config);
-		Run(policy, 0, 24000, true, Silent);        // kick, kick, give up
+		Policy policy(SlowConfig());
+		Run(policy, 0, 24000, true, Silent);        // kick, kick
 		Run(policy, 24000, 60000, false, Silent);   // real pause
 		auto actions = Actions(Run(policy, 60000, 64000, true, Silent));
 		CHECK(actions.size() == 1 && actions[0].decision.action == Action::Kick);
@@ -394,18 +381,6 @@ namespace
 		CHECK(!actions.empty() && actions[0].atMs == 15000);
 	}
 
-	void ReopenWaitsLongerThanAKick()
-	{
-		// Reopening drops the connection, so a phone that streams silence for a few seconds
-		// must not trigger it.
-		Policy policy;
-		const auto first = FirstActionMs(policy, 1000, 5000, Action::Kick);
-		const auto second = FirstActionMs(policy, first + 50, 20000, Action::Kick);
-		policy.KickFinished(second + 1000);
-		const auto reopen = FirstActionMs(policy, second + 1050, 60000, Action::Reopen);
-		CHECK(reopen == second + 11000);
-	}
-
 	void HeardAudioFollowsTheEpisode()
 	{
 		Policy policy;
@@ -435,7 +410,6 @@ namespace
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_STOPPED)) == L"stopped by the app");
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_CLOSED)) == L"terminated by the app");
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_PARENT_GONE)) == L"main process gone");
-		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_AUDIO_STALLED)) == L"audio stalled, reopen");
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_CREATE_FAILED)) == L"could not create the connection");
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_REQUEST_TIMED_OUT)) == L"open timed out");
 		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_DENIED_BY_SYSTEM)) == L"open denied by Windows");
@@ -452,28 +426,28 @@ namespace
 	void TraceWithoutSamplesSaysSo()
 	{
 		apc::ConnectionTrace trace(1000);
-		CHECK(trace.Describe(4500) == L"open for 3500 ms, streaming=never read, last audio never");
+		CHECK(trace.Describe(4500) == L"open for 3500 ms, stream open=never read, last audio never");
 	}
 
-	void TraceReportsTheLastAudioAndStreamingState()
+	void TraceReportsTheLastAudioAndStreamState()
 	{
 		apc::ConnectionTrace trace(1000);
 		trace.Observe({ 2000, true, Loud, false });
 		trace.Observe({ 7000, true, Silent, false });
-		CHECK(trace.Describe(7040) == L"open for 6040 ms, streaming=1 (read 40 ms before), last audio 5040 ms before");
+		CHECK(trace.Describe(7040) == L"open for 6040 ms, stream open=1 (read 40 ms before), last audio 5040 ms before");
 		trace.Observe({ 7100, false, Silent, false });
-		CHECK(trace.Describe(7200) == L"open for 6200 ms, streaming=0 (read 100 ms before), last audio 5200 ms before");
+		CHECK(trace.Describe(7200) == L"open for 6200 ms, stream open=0 (read 100 ms before), last audio 5200 ms before");
 		trace.Observe({ 7300, std::nullopt, Silent, false });
-		CHECK(trace.Describe(7300) == L"open for 6300 ms, streaming=unreadable (read 0 ms before), last audio 5300 ms before");
+		CHECK(trace.Describe(7300) == L"open for 6300 ms, stream open=unreadable (read 0 ms before), last audio 5300 ms before");
 		trace.Observe({ 7400, true, Loud, false });
-		CHECK(trace.Describe(7450) == L"open for 6450 ms, streaming=1 (read 50 ms before), last audio 50 ms before");
+		CHECK(trace.Describe(7450) == L"open for 6450 ms, stream open=1 (read 50 ms before), last audio 50 ms before");
 	}
 
 	void TraceTreatsThresholdAsSilence()
 	{
 		apc::ConnectionTrace trace(0);
 		trace.Observe({ 50, true, Config{}.peakThreshold, false });
-		CHECK(trace.Describe(50) == L"open for 50 ms, streaming=1 (read 0 ms before), last audio never");
+		CHECK(trace.Describe(50) == L"open for 50 ms, stream open=1 (read 0 ms before), last audio never");
 	}
 }
 
@@ -486,9 +460,8 @@ int main()
 		{ "StallKicksAfterThreeSecondsOfSilence", StallKicksAfterThreeSecondsOfSilence },
 		{ "NoKickBeforeThreeSeconds", NoKickBeforeThreeSeconds },
 		{ "SecondKickWaitsForTheGap", SecondKickWaitsForTheGap },
-		{ "ReopenAfterTwoFailedKicks", ReopenAfterTwoFailedKicks },
-		{ "GiveUpOnceWhenReopenNotAllowed", GiveUpOnceWhenReopenNotAllowed },
-		{ "NothingAfterReopen", NothingAfterReopen },
+		{ "TwoKicksThenTheConnectionIsLeftAlone", TwoKicksThenTheConnectionIsLeftAlone },
+		{ "ShippedTimingsLeaveAnIdlePhoneAlone", ShippedTimingsLeaveAnIdlePhoneAlone },
 		{ "AudioAfterKickStopsRepairs", AudioAfterKickStopsRepairs },
 		{ "UnreadableJackNeverRepairs", UnreadableJackNeverRepairs },
 		{ "UnreadableJackEndsTheEpisode", UnreadableJackEndsTheEpisode },
@@ -498,7 +471,7 @@ int main()
 		{ "NewEpisodeAfterARealPauseResetsKicks", NewEpisodeAfterARealPauseResetsKicks },
 		{ "NewEpisodeAfterAudioResetsKicks", NewEpisodeAfterAudioResetsKicks },
 		{ "JackFlapDuringAStallKeepsTheLadder", JackFlapDuringAStallKeepsTheLadder },
-		{ "JackFlapAfterReopenStaysQuiet", JackFlapAfterReopenStaysQuiet },
+		{ "JackFlapAfterTheLastKickStaysQuiet", JackFlapAfterTheLastKickStaysQuiet },
 		{ "EpisodeStartIsReportedOnce", EpisodeStartIsReportedOnce },
 		{ "PeakAtThresholdIsSilence", PeakAtThresholdIsSilence },
 		{ "LastKickTimeIsRecorded", LastKickTimeIsRecorded },
@@ -506,10 +479,9 @@ int main()
 		{ "FirstKickIsShortSecondIsFull", FirstKickIsShortSecondIsFull },
 		{ "ShippedSecondKickFollowsQuickly", ShippedSecondKickFollowsQuickly },
 		{ "GapCountsFromTheEndOfTheKick", GapCountsFromTheEndOfTheKick },
-		{ "ReopenWaitsLongerThanAKick", ReopenWaitsLongerThanAKick },
 		{ "HeardAudioFollowsTheEpisode", HeardAudioFollowsTheEpisode },
 		{ "JackFlapKeepsTheLadderAtRealUptimes", JackFlapKeepsTheLadderAtRealUptimes },
-		{ "GiveUpIsReArmedAfterARealPause", GiveUpIsReArmedAfterARealPause },
+		{ "KicksAreReArmedAfterARealPause", KicksAreReArmedAfterARealPause },
 		{ "EndpointGuidNeedsBothBraces", EndpointGuidNeedsBothBraces },
 		{ "ConnectedDeviceMatchesItself", ConnectedDeviceMatchesItself },
 		{ "EndpointGuidFromLoopbackSessionId", EndpointGuidFromLoopbackSessionId },
@@ -520,7 +492,7 @@ int main()
 		{ "ExitReasonsAreNamed", ExitReasonsAreNamed },
 		{ "CrashesAndOtherErrorsAreToldApart", CrashesAndOtherErrorsAreToldApart },
 		{ "TraceWithoutSamplesSaysSo", TraceWithoutSamplesSaysSo },
-		{ "TraceReportsTheLastAudioAndStreamingState", TraceReportsTheLastAudioAndStreamingState },
+		{ "TraceReportsTheLastAudioAndStreamState", TraceReportsTheLastAudioAndStreamState },
 		{ "TraceTreatsThresholdAsSilence", TraceTreatsThresholdAsSilence },
 	};
 	for (const auto& [name, test] : tests)

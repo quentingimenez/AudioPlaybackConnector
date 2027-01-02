@@ -162,4 +162,29 @@ Log of the faster build from 2026-12-29 to 2027-01-02, 162 streaming episodes, 2
   2.4-3.6 s after the unmute, so the phone may simply have started playing then.
 - 11 had no audio before the stream ended or the connection was reopened (4 reopens, 1 give-up).
   Three of these came in a row on 2027-01-02 within a minute: two mutes each, and a reopen did not
-  bring audio back either. Unexplained: a stall that no repair fixes, or a phone streaming silence.
+  bring audio back either. The phone was locked and idle: see the next section.
+
+### 2027-01-02: an open stream is not playback, no more automatic reopen
+
+The notes above read `IsConnected = 1` on the jack as "the phone streams", and streams without audio
+as failed repairs. That was wrong. The jack only says that the A2DP stream is open:
+
+- The iPhone often opens it 0.1-0.4 s after a connection, even locked with nothing playing, and sends
+  silence. The three silent streams in a row above were exactly that.
+- It can also stay open for minutes: one stream was still open 433 s after its last audio, so the
+  "~2-10 s after a pause, then suspends" above does not always hold.
+- An idle phone and a real stall then give the same values: jack 1, peak 0. So the numbers of
+  streams "without audio" in this document mix both, and say nothing about how often a repair fails.
+
+Looking for a signal that tells them apart:
+
+- Windows does not list the phone in `GlobalSystemMediaTransportControlsSessionManager`.
+- Apple Media Service (GATT `89D3502B-0F36-433A-8EF4-C502AD55F8DC`) can be read from the PC once
+  subscribed to its Entity Update. Its PlaybackInfo said 0 (paused) while real sound was arriving
+  (peak up to 0.06), probably from an app that publishes no Now Playing information. So 0 does not
+  prove an idle phone. Whether 1 is reliable was not tested.
+
+Decision: keep the mutes, which nobody hears on an idle phone, and remove the automatic reopen
+(`APC_E_AUDIO_STALLED`, `--allowReopen`). It disconnected an idle phone for nothing, and of the 9
+reopens in the log only 2 were followed by audio within 10 s. Cost: a real stall that two mutes do
+not fix now needs a reconnection by hand.
