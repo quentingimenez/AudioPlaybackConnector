@@ -166,7 +166,7 @@ std::optional<HRESULT> WorkerExitFromWait(DWORD waitResult)
 *  restarts the pin; if that does not help, the worker exits with APC_E_AUDIO_STALLED and the
 *  parent opens the connection again. See docs/research/2026-09-12-bt-interrupt-no-sound.md. */
 template <typename Wait>
-HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wait)
+HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::ConnectionTrace& trace, Wait&& wait)
 {
 	using namespace apc::stall;
 	Config config;
@@ -210,7 +210,9 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 		}
 
 		const auto streaming = ReadStreaming(binding->capture.get());
-		const auto decision = policy.Observe({ now, streaming, *peak, *muted });
+		const Sample sample{ now, streaming, *peak, *muted };
+		trace.Observe(sample);
+		const auto decision = policy.Observe(sample);
 		if (decision.episodeStarted)
 		{
 			DebugLog(L"watchdog: source started streaming");
@@ -352,9 +354,12 @@ int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName
 			// Plus a fourth: the audio watchdog gave up on a stalled sink and asks for a reopen.
 			HANDLE handles[3] = { closedHandle, stopEvent.get(), parentProcess.get() };
 			const DWORD handleCount = parentProcess ? 3 : 2;
-			result = WatchAudioStream(deviceId, allowReopen, [&](DWORD timeoutMs) {
+			apc::ConnectionTrace trace(GetTickCount64());
+			result = WatchAudioStream(deviceId, allowReopen, trace, [&](DWORD timeoutMs) {
 				return WaitForMultipleObjects(handleCount, handles, FALSE, timeoutMs);
 				});
+			DebugLog(L"worker: connection ended: " + apc::ExitReason(static_cast<uint32_t>(result)) +
+				L" (" + Hex32(static_cast<uint32_t>(result)) + L"), " + trace.Describe(GetTickCount64()));
 		}
 
 		/* 這裡什麼都不用做，讓 connection 正常解構即可。
@@ -1004,6 +1009,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		if (it->second.state != ConnectionState::Stopping)
 		{
 			it->second.state = ConnectionState::Stopping;
+			DebugLog(L"WM_DISCONNECTDEVICE: disconnect button, token=" + std::to_wstring(it->second.token));
 
 			// 拆掉這條連線會把系統唯一的 A2DP sink 一起關掉，此刻還連著的其他裝置
 			// 會在接下來幾秒內被連帶斷開。把它們逐一登記起來，WM_WORKEREXITED
@@ -1079,6 +1085,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		{
 			LOG_IF_WIN32_BOOL_FALSE(GetExitCodeProcess(worker->second->process.get(), &exitCode));
 		}
+		// Logged for every worker, so that one that crashed or was terminated leaves a trace too.
+		DebugLog(L"WM_WORKEREXITED: token=" + std::to_wstring(payload->token) +
+			L" exit=" + Hex32(exitCode) + L" (" + apc::ExitReason(exitCode) + L")");
 		DestroyWorker(payload->token);
 
 		auto it = g_audioPlaybackConnections.find(deviceId);
@@ -1702,6 +1711,7 @@ void SetupProximityWatcher()
 				connected = winrt::unbox_value_or<bool>(v, false);
 			if (!connected)
 				return; // 走遠時系統自己斷鏈路，這裡沒有事可做
+			DebugLog(L"bluetooth link: " + std::wstring(device.Id()) + L" connected=1");
 			auto payload = std::make_unique<ProximityPayload>();
 			payload->aepId = std::wstring(device.Id());
 			payload->connected = true;
@@ -1711,7 +1721,13 @@ void SetupProximityWatcher()
 		g_proximityUpdatedToken = g_proximityWatcher.Updated([onArrived](const DeviceWatcher&, const DeviceInformationUpdate& update) {
 			bool connected = false;
 			if (auto v = update.Properties().TryLookup(L"System.Devices.Aep.IsConnected"))
+			{
 				connected = winrt::unbox_value_or<bool>(v, false);
+				// Compare the time with "connection ended". Measured once each with an iPhone: 0.14 s
+				// after it when the phone's Bluetooth was turned off, 1.6 s after it when the app
+				// closed the connection (the idle link then drops by itself).
+				DebugLog(L"bluetooth link: " + std::wstring(update.Id()) + L" connected=" + (connected ? L"1" : L"0"));
+			}
 			if (!connected)
 				return;
 			auto payload = std::make_unique<ProximityPayload>();

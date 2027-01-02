@@ -72,32 +72,8 @@ struct ConnectionEntry
 	ConnectionState state = ConnectionState::Connecting;
 };
 
-// worker 用行程結束碼把結果帶回父行程。結束碼與 HRESULT 同樣是 32 位元，
-// 所以協定就直接定成「結束碼是一個 HRESULT」：能對應到友善訊息的少數幾種原因
-// 用下面的自訂值，其餘一律原封不動帶回真正的 HRESULT，父行程才有辦法顯示
-// 「裝置被占用」這類具體原因，而不是一律 Unknown error。
-//
-// 自訂值設了 customer-defined bit (0x20000000)，系統 HRESULT 不會用這個位元，
-// 因此不可能和真正的錯誤碼相撞。
-/**/
-// 曾經連上，之後正常結束（未細分原因）
-constexpr HRESULT APC_S_CLOSED = S_OK;
-// 曾經連上的 worker 是「為什麼」結束的。三種理由以前都回傳 APC_S_CLOSED，分不出來，
-// 於是「使用者按了斷線」和「連線被系統關掉」在父行程眼中一模一樣。這幾個是自訂的
-// 成功碼（severity 0 + customer bit），SUCCEEDED() 為真，不會被當成錯誤。
-/**/
-// 連線被對方或系統關閉
-constexpr HRESULT APC_S_REMOTE_CLOSED = static_cast<HRESULT>(0x20000001);
-constexpr HRESULT APC_S_STOPPED = static_cast<HRESULT>(0x20000002);      // 父行程要求停止
-constexpr HRESULT APC_S_PARENT_GONE = static_cast<HRESULT>(0x20000003);  // 父行程不見了
-constexpr HRESULT APC_E_CREATE_FAILED = static_cast<HRESULT>(0xA0000001);     // TryCreateFromId 回傳 null
-constexpr HRESULT APC_E_REQUEST_TIMED_OUT = static_cast<HRESULT>(0xA0000002);
-constexpr HRESULT APC_E_DENIED_BY_SYSTEM = static_cast<HRESULT>(0xA0000003);
-// The connection was open but its sink received no audio while the phone streamed, and the
-// watchdog's session kicks did not bring it back (WatchAudioStream). The parent opens the
-// connection again. 0xA0000004 was the removed APC_E_ENDPOINT_NOT_ACTIVE: not reused.
-// See docs/research/2026-09-12-bt-interrupt-no-sound.md.
-constexpr HRESULT APC_E_AUDIO_STALLED = static_cast<HRESULT>(0xA0000005);
+// Worker exit codes and the log text for a connection that ended.
+#include "WorkerExit.hpp"
 
 // RegisterWaitForSingleObject 取得的 handle 不是用 CloseHandle 釋放的，wil 也只包了
 // 新版 threadpool 的 PTP_WAIT，所以這裡自己補一個。UnregisterWaitEx 一定要傳

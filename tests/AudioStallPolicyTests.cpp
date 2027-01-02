@@ -1,5 +1,6 @@
-// Unit tests for AudioStallPolicy.hpp. Built and run by tools/verify.ps1.
+// Unit tests for AudioStallPolicy.hpp and WorkerExit.hpp. Built and run by tools/verify.ps1.
 #include "../AudioStallPolicy.hpp"
+#include "../WorkerExit.hpp"
 
 #include <cstdio>
 #include <functional>
@@ -427,6 +428,53 @@ namespace
 		Run(policy, 0, 4000, true, Silent);
 		CHECK(policy.LastKickMs() == 3000);
 	}
+
+	void ExitReasonsAreNamed()
+	{
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_REMOTE_CLOSED)) == L"closed by the phone, a lost link or Windows");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_STOPPED)) == L"stopped by the app");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_CLOSED)) == L"terminated by the app");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_S_PARENT_GONE)) == L"main process gone");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_AUDIO_STALLED)) == L"audio stalled, reopen");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_CREATE_FAILED)) == L"could not create the connection");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_REQUEST_TIMED_OUT)) == L"open timed out");
+		CHECK(apc::ExitReason(static_cast<uint32_t>(APC_E_DENIED_BY_SYSTEM)) == L"open denied by Windows");
+	}
+
+	void CrashesAndOtherErrorsAreToldApart()
+	{
+		CHECK(apc::ExitReason(0xC0000005) == L"worker crashed");
+		CHECK(apc::ExitReason(0xC0000409) == L"worker crashed");
+		CHECK(apc::ExitReason(0x80004005) == L"error");
+		CHECK(apc::ExitReason(0xA00000FF) == L"error");
+	}
+
+	void TraceWithoutSamplesSaysSo()
+	{
+		apc::ConnectionTrace trace(1000);
+		CHECK(trace.Describe(4500) == L"open for 3500 ms, streaming=never read, last audio never");
+	}
+
+	void TraceReportsTheLastAudioAndStreamingState()
+	{
+		apc::ConnectionTrace trace(1000);
+		trace.Observe({ 2000, true, Loud, false });
+		trace.Observe({ 7000, true, Silent, false });
+		CHECK(trace.Describe(7040) == L"open for 6040 ms, streaming=1 (read 40 ms before), last audio 5040 ms before");
+		trace.Observe({ 7100, false, Silent, false });
+		CHECK(trace.Describe(7200) == L"open for 6200 ms, streaming=0 (read 100 ms before), last audio 5200 ms before");
+		trace.Observe({ 7300, std::nullopt, Silent, false });
+		CHECK(trace.Describe(7300) == L"open for 6300 ms, streaming=unreadable (read 0 ms before), last audio 5300 ms before");
+		trace.Observe({ 7400, true, Loud, false });
+		CHECK(trace.Describe(7450) == L"open for 6450 ms, streaming=1 (read 50 ms before), last audio 50 ms before");
+	}
+
+	void TraceTreatsThresholdAsSilence()
+	{
+		apc::ConnectionTrace trace(0);
+		trace.Observe({ 50, true, Config{}.peakThreshold, false });
+		CHECK(trace.Describe(50) == L"open for 50 ms, streaming=1 (read 0 ms before), last audio never");
+	}
 }
 
 int main()
@@ -469,6 +517,11 @@ int main()
 		{ "UsesTheLastMarker", UsesTheLastMarker },
 		{ "CaptureEndpointIdIsBuiltFromTheGuid", CaptureEndpointIdIsBuiltFromTheGuid },
 		{ "ConnectedDeviceMatchesIgnoringCaseAndPrefix", ConnectedDeviceMatchesIgnoringCaseAndPrefix },
+		{ "ExitReasonsAreNamed", ExitReasonsAreNamed },
+		{ "CrashesAndOtherErrorsAreToldApart", CrashesAndOtherErrorsAreToldApart },
+		{ "TraceWithoutSamplesSaysSo", TraceWithoutSamplesSaysSo },
+		{ "TraceReportsTheLastAudioAndStreamingState", TraceReportsTheLastAudioAndStreamingState },
+		{ "TraceTreatsThresholdAsSilence", TraceTreatsThresholdAsSilence },
 	};
 	for (const auto& [name, test] : tests)
 	{
