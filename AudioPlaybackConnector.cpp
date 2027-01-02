@@ -171,14 +171,14 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 	using namespace apc::stall;
 	Config config;
 	config.reopenAllowed = allowReopen;
-	config.silenceToKickMs = WATCHDOG_SILENCE_TO_KICK_MS;
 	Policy policy(config);
 	std::optional<Binding> binding;
 	uint64_t nextBindMs = 0;
+	uint64_t unboundSinceMs = GetTickCount64();
 
 	while (true)
 	{
-		if (auto exit = WorkerExitFromWait(wait(WATCHDOG_SAMPLE_MS)))
+		if (auto exit = WorkerExitFromWait(wait(policy.HeardAudio() ? WATCHDOG_SAMPLE_HEARD_MS : WATCHDOG_SAMPLE_MS)))
 		{
 			return *exit;
 		}
@@ -190,7 +190,7 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 			{
 				continue;
 			}
-			nextBindMs = now + WATCHDOG_BIND_RETRY_MS;
+			nextBindMs = now + (now - unboundSinceMs < WATCHDOG_BIND_FAST_FOR_MS ? WATCHDOG_BIND_FAST_MS : WATCHDOG_BIND_RETRY_MS);
 			binding = FindBinding(deviceId);
 			if (!binding)
 			{
@@ -205,6 +205,7 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 		{
 			DebugLog(L"watchdog: endpoint or session gone, binding again");
 			binding.reset();
+			unboundSinceMs = now;
 			continue;
 		}
 
@@ -231,22 +232,28 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 			{
 				DebugLog(L"watchdog: could not mute the session");
 				binding.reset();
+				unboundSinceMs = now;
 				break;
 			}
-			DWORD muteWait = WAIT_FAILED;
+			const auto mutedAt = GetTickCount64();
+			uint64_t heldMs = 0;
+			bool stopped = false;
 			{
 				// Unmute on every path, even if waiting throws.
 				auto unmute = wil::scope_exit([&] { LOG_IF_FAILED(binding->volume->SetMute(FALSE, nullptr)); });
-				muteWait = wait(WATCHDOG_KICK_MUTE_MS);
+				while (heldMs < WATCHDOG_KICK_MAX_MS &&
+					(decision.fullHold || !stopped || heldMs < WATCHDOG_KICK_MIN_MS))
+				{
+					if (auto exit = WorkerExitFromWait(wait(WATCHDOG_KICK_PROBE_MS)))
+					{
+						return *exit;
+					}
+					heldMs = GetTickCount64() - mutedAt;
+					stopped = stopped || !IsSessionActive(binding->session.get());
+				}
 			}
-			if (auto exit = WorkerExitFromWait(muteWait))
-			{
-				return *exit;
-			}
-			if (auto exit = WorkerExitFromWait(wait(WATCHDOG_KICK_SETTLE_MS)))
-			{
-				return *exit;
-			}
+			policy.KickFinished(GetTickCount64());
+			DebugLog(L"watchdog: mute held " + std::to_wstring(heldMs) + L" ms, stream stopped=" + (stopped ? L"1" : L"0"));
 			break;
 		}
 		case Action::Reopen:

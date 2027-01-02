@@ -146,6 +146,13 @@ namespace apc::stall
 		return SUCCEEDED(session->GetState(&state)) && state != AudioSessionStateExpired;
 	}
 
+	// False once the audio service stopped the session's stream, which is what a mute does.
+	inline bool IsSessionActive(IAudioSessionControl* session)
+	{
+		AudioSessionState state = AudioSessionStateInactive;
+		return SUCCEEDED(session->GetState(&state)) && state == AudioSessionStateActive;
+	}
+
 	inline std::optional<bool> ReadMute(ISimpleAudioVolume* volume)
 	{
 		BOOL muted = FALSE;

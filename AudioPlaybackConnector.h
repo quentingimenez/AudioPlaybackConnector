@@ -191,14 +191,20 @@ constexpr UINT_PTR TIMER_AUTORECONNECT = 1;
 constexpr UINT AUTORECONNECT_DELAY_MS = 2500;
 
 // Audio watchdog in the worker (WatchAudioStream, AudioStallPolicy.hpp).
-constexpr DWORD WATCHDOG_SAMPLE_MS = 250;
-// Streaming with no audio for this long is a stall. A healthy start brings audio well under 1 s
-// after the jack reports streaming (measured with an iPhone); every millisecond here is heard
-// as delay when the stall hits, since the kick only restores audio ~1 s after it starts.
-constexpr uint64_t WATCHDOG_SILENCE_TO_KICK_MS = 1000;
+// Every millisecond until the kick is heard as delay when the stall hits, so sample fast until
+// audio was heard (one sample costs ~0.2 ms), then slowly. The thresholds are in Config.
+constexpr DWORD WATCHDOG_SAMPLE_MS = 50;
+constexpr DWORD WATCHDOG_SAMPLE_HEARD_MS = 250;
+// The sink's session appears shortly after the connection opens: look for it often at first.
+constexpr uint64_t WATCHDOG_BIND_FAST_MS = 250;
+constexpr uint64_t WATCHDOG_BIND_FAST_FOR_MS = 10000;
 constexpr uint64_t WATCHDOG_BIND_RETRY_MS = 2000;
-constexpr DWORD WATCHDOG_KICK_MUTE_MS = 1000;   // the pin needs ~0.7 s to reach PAUSE
-constexpr DWORD WATCHDOG_KICK_SETTLE_MS = 1500;
+// The audio service stops the session's stream ~1.5 ms after the mute (measured), which pauses
+// the capture pin. The first kick ends once that is seen, but not before the minimum; the next
+// ones hold the mute for the full time.
+constexpr DWORD WATCHDOG_KICK_MIN_MS = 50;
+constexpr DWORD WATCHDOG_KICK_PROBE_MS = 10;
+constexpr DWORD WATCHDOG_KICK_MAX_MS = 1000;
 // A device reopened for silence gets no second automatic reopen within this time.
 constexpr uint64_t STALL_REOPEN_COOLDOWN_MS = 120000;
 std::unordered_map<std::wstring, uint64_t> g_lastStallReopen; // deviceId -> GetTickCount64()
