@@ -166,19 +166,19 @@ std::optional<HRESULT> WorkerExitFromWait(DWORD waitResult)
 *  restarts the pin; if that does not help, the worker exits with APC_E_AUDIO_STALLED and the
 *  parent opens the connection again. See docs/research/2026-09-12-bt-interrupt-no-sound.md. */
 template <typename Wait>
-HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wait)
+HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, apc::ConnectionTrace& trace, Wait&& wait)
 {
 	using namespace apc::stall;
 	Config config;
 	config.reopenAllowed = allowReopen;
-	config.silenceToKickMs = WATCHDOG_SILENCE_TO_KICK_MS;
 	Policy policy(config);
 	std::optional<Binding> binding;
 	uint64_t nextBindMs = 0;
+	uint64_t unboundSinceMs = GetTickCount64();
 
 	while (true)
 	{
-		if (auto exit = WorkerExitFromWait(wait(WATCHDOG_SAMPLE_MS)))
+		if (auto exit = WorkerExitFromWait(wait(policy.HeardAudio() ? WATCHDOG_SAMPLE_HEARD_MS : WATCHDOG_SAMPLE_MS)))
 		{
 			return *exit;
 		}
@@ -190,7 +190,7 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 			{
 				continue;
 			}
-			nextBindMs = now + WATCHDOG_BIND_RETRY_MS;
+			nextBindMs = now + (now - unboundSinceMs < WATCHDOG_BIND_FAST_FOR_MS ? WATCHDOG_BIND_FAST_MS : WATCHDOG_BIND_RETRY_MS);
 			binding = FindBinding(deviceId);
 			if (!binding)
 			{
@@ -205,11 +205,14 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 		{
 			DebugLog(L"watchdog: endpoint or session gone, binding again");
 			binding.reset();
+			unboundSinceMs = now;
 			continue;
 		}
 
 		const auto streaming = ReadStreaming(binding->capture.get());
-		const auto decision = policy.Observe({ now, streaming, *peak, *muted });
+		const Sample sample{ now, streaming, *peak, *muted };
+		trace.Observe(sample);
+		const auto decision = policy.Observe(sample);
 		if (decision.episodeStarted)
 		{
 			DebugLog(L"watchdog: source started streaming");
@@ -231,22 +234,28 @@ HRESULT WatchAudioStream(std::wstring_view deviceId, bool allowReopen, Wait&& wa
 			{
 				DebugLog(L"watchdog: could not mute the session");
 				binding.reset();
+				unboundSinceMs = now;
 				break;
 			}
-			DWORD muteWait = WAIT_FAILED;
+			const auto mutedAt = GetTickCount64();
+			uint64_t heldMs = 0;
+			bool stopped = false;
 			{
 				// Unmute on every path, even if waiting throws.
 				auto unmute = wil::scope_exit([&] { LOG_IF_FAILED(binding->volume->SetMute(FALSE, nullptr)); });
-				muteWait = wait(WATCHDOG_KICK_MUTE_MS);
+				while (heldMs < WATCHDOG_KICK_MAX_MS &&
+					(decision.fullHold || !stopped || heldMs < WATCHDOG_KICK_MIN_MS))
+				{
+					if (auto exit = WorkerExitFromWait(wait(WATCHDOG_KICK_PROBE_MS)))
+					{
+						return *exit;
+					}
+					heldMs = GetTickCount64() - mutedAt;
+					stopped = stopped || !IsSessionActive(binding->session.get());
+				}
 			}
-			if (auto exit = WorkerExitFromWait(muteWait))
-			{
-				return *exit;
-			}
-			if (auto exit = WorkerExitFromWait(wait(WATCHDOG_KICK_SETTLE_MS)))
-			{
-				return *exit;
-			}
+			policy.KickFinished(GetTickCount64());
+			DebugLog(L"watchdog: mute held " + std::to_wstring(heldMs) + L" ms, stream stopped=" + (stopped ? L"1" : L"0"));
 			break;
 		}
 		case Action::Reopen:
@@ -345,9 +354,12 @@ int RunWorkerProcess(std::wstring_view deviceId, std::wstring_view stopEventName
 			// Plus a fourth: the audio watchdog gave up on a stalled sink and asks for a reopen.
 			HANDLE handles[3] = { closedHandle, stopEvent.get(), parentProcess.get() };
 			const DWORD handleCount = parentProcess ? 3 : 2;
-			result = WatchAudioStream(deviceId, allowReopen, [&](DWORD timeoutMs) {
+			apc::ConnectionTrace trace(GetTickCount64());
+			result = WatchAudioStream(deviceId, allowReopen, trace, [&](DWORD timeoutMs) {
 				return WaitForMultipleObjects(handleCount, handles, FALSE, timeoutMs);
 				});
+			DebugLog(L"worker: connection ended: " + apc::ExitReason(static_cast<uint32_t>(result)) +
+				L" (" + Hex32(static_cast<uint32_t>(result)) + L"), " + trace.Describe(GetTickCount64()));
 		}
 
 		/* 這裡什麼都不用做，讓 connection 正常解構即可。
@@ -997,6 +1009,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		if (it->second.state != ConnectionState::Stopping)
 		{
 			it->second.state = ConnectionState::Stopping;
+			DebugLog(L"WM_DISCONNECTDEVICE: disconnect button, token=" + std::to_wstring(it->second.token));
 
 			// 拆掉這條連線會把系統唯一的 A2DP sink 一起關掉，此刻還連著的其他裝置
 			// 會在接下來幾秒內被連帶斷開。把它們逐一登記起來，WM_WORKEREXITED
@@ -1072,6 +1085,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 		{
 			LOG_IF_WIN32_BOOL_FALSE(GetExitCodeProcess(worker->second->process.get(), &exitCode));
 		}
+		// Logged for every worker, so that one that crashed or was terminated leaves a trace too.
+		DebugLog(L"WM_WORKEREXITED: token=" + std::to_wstring(payload->token) +
+			L" exit=" + Hex32(exitCode) + L" (" + apc::ExitReason(exitCode) + L")");
 		DestroyWorker(payload->token);
 
 		auto it = g_audioPlaybackConnections.find(deviceId);
@@ -1695,6 +1711,7 @@ void SetupProximityWatcher()
 				connected = winrt::unbox_value_or<bool>(v, false);
 			if (!connected)
 				return; // 走遠時系統自己斷鏈路，這裡沒有事可做
+			DebugLog(L"bluetooth link: " + std::wstring(device.Id()) + L" connected=1");
 			auto payload = std::make_unique<ProximityPayload>();
 			payload->aepId = std::wstring(device.Id());
 			payload->connected = true;
@@ -1704,7 +1721,13 @@ void SetupProximityWatcher()
 		g_proximityUpdatedToken = g_proximityWatcher.Updated([onArrived](const DeviceWatcher&, const DeviceInformationUpdate& update) {
 			bool connected = false;
 			if (auto v = update.Properties().TryLookup(L"System.Devices.Aep.IsConnected"))
+			{
 				connected = winrt::unbox_value_or<bool>(v, false);
+				// Compare the time with "connection ended". Measured once each with an iPhone: 0.14 s
+				// after it when the phone's Bluetooth was turned off, 1.6 s after it when the app
+				// closed the connection (the idle link then drops by itself).
+				DebugLog(L"bluetooth link: " + std::wstring(update.Id()) + L" connected=" + (connected ? L"1" : L"0"));
+			}
 			if (!connected)
 				return;
 			auto payload = std::make_unique<ProximityPayload>();

@@ -17,8 +17,11 @@ namespace apc::stall
 	struct Config
 	{
 		float peakThreshold = 0.00001F;   // capture peak above this counts as audio
-		uint64_t silenceToKickMs = 3000;  // streaming without any audio for this long = stalled
-		uint64_t kickGapMs = 10000;       // minimum time between two repairs
+		// Streaming without any audio for this long = stalled. A healthy start brings audio
+		// ~170 ms after the jack (iPhone); a kick on a slower start only costs ~0.2 s of silence.
+		uint64_t silenceToKickMs = 350;
+		uint64_t kickGapMs = 500;         // minimum time between two kicks (audio returns ~175 ms after one)
+		uint64_t reopenGapMs = 10000;     // minimum time between the last kick and a reopen
 		int maxKicks = 2;                 // session mute/unmute kicks before reopening
 		uint64_t quietResetMs = 30000;    // a stop this long is a real pause: repairs start over
 		bool reopenAllowed = true;        // false when the parent reopened this device recently
@@ -45,6 +48,7 @@ namespace apc::stall
 		Action action = Action::None;
 		bool episodeStarted = false;  // the phone started streaming
 		bool audioArrived = false;    // first audio of this episode
+		bool fullHold = false;        // Kick: hold the mute for its full length
 	};
 
 	// The audio service's loopback session for an A2DP sink has an identifier ending in
@@ -61,7 +65,11 @@ namespace apc::stall
 	public:
 		explicit Policy(Config config = {});
 		Decision Observe(const Sample& sample);
+		// The kick returned by the last Observe is over: gaps count from here.
+		void KickFinished(uint64_t nowMs);
 
+		// Audio flowed in the current streaming episode.
+		bool HeardAudio() const;
 		int Kicks() const;
 		uint64_t EpisodeStartMs() const;
 		uint64_t LastKickMs() const;
@@ -138,7 +146,8 @@ namespace apc::stall
 		{
 			return decision;
 		}
-		if (m_kicks > 0 && sample.nowMs - m_lastKickMs < m_config.kickGapMs)
+		const auto gapMs = m_kicks < m_config.maxKicks ? m_config.kickGapMs : m_config.reopenGapMs;
+		if (m_kicks > 0 && sample.nowMs - m_lastKickMs < gapMs)
 		{
 			return decision;
 		}
@@ -148,6 +157,8 @@ namespace apc::stall
 			++m_kicks;
 			m_lastKickMs = sample.nowMs;
 			decision.action = Action::Kick;
+			// The first kick is as short as possible; if it did not help, hold the next ones.
+			decision.fullHold = m_kicks > 1;
 		}
 		else
 		{
@@ -157,6 +168,8 @@ namespace apc::stall
 		return decision;
 	}
 
+	inline void Policy::KickFinished(uint64_t nowMs) { m_lastKickMs = nowMs; }
+	inline bool Policy::HeardAudio() const { return m_inEpisode && m_heardAudio; }
 	inline int Policy::Kicks() const { return m_kicks; }
 	inline uint64_t Policy::EpisodeStartMs() const { return m_episodeStartMs; }
 	inline uint64_t Policy::LastKickMs() const { return m_lastKickMs; }

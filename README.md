@@ -24,9 +24,12 @@ In addition to the features from the aforementioned forked projects, the followi
 * Optional notification on application startup
 * Repairs "connected but no sound": Windows 11 can keep the Bluetooth capture path running while
   handing no audio to the audio engine (seen with an iPhone after standby or going out of range).
-  While the phone streams and no audio arrives for 1 s, the app mutes and unmutes the sink's audio
+  While the phone streams and no audio arrives for 0.35 s, the app mutes and unmutes the sink's audio
   session, which restarts the path; if that fails twice it reopens the connection. Steps are logged
   to `%TEMP%\apc_debug.log` (`watchdog:` lines).
+* Logs why a connection ended to the same file (`connection ended:`, `WM_WORKEREXITED:` and
+  `bluetooth link:` lines): who stopped it, how long after the last audio, and whether the
+  Bluetooth link itself dropped.
 
 Tested only on Windows 11 23H2 (as I am using Win11). Compatibility with other versions is not guaranteed.
 Issues encountered on other versions can be reported via GitHub Issues, but reproduction and fixes cannot be guaranteed.

@@ -137,3 +137,29 @@ Three weeks of daily use (log read on 2026-12-29, 339 streaming episodes): 268 h
 logged at ~3.8 s, an upper bound: nothing is sampled during the 2.5 s of a kick), 35 were kicked
 and ended without audio (unexplained: the phone may have streamed silence), 6 ended too early to
 tell. The watchdog reopened the connection 5 times and gave up 4 times.
+
+### 2026-12-29: recovery under 1 s
+
+The first version needed about 2 s: 1 s to call the stall, 1 s of mute. Neither is necessary.
+
+- Healthy starts: with 250 ms sampling, about a third had audio on the first sample and nearly all
+  others on the second, which puts the first audio ~170 ms after the jack.
+- Muting the loopback session makes it leave the Active state in 1.3-1.5 ms, and it is Active again
+  1.4 ms after the unmute (five runs, phone connected but paused). N0ahTM/AudioPlaybackConnector2
+  measured 1-14 ms, with audio back ~175 ms after the unmute.
+- 23 of the 30 repaired streams were the first one after a connection.
+
+New timings: sample every 50 ms until audio is heard, kick after 350 ms of silence, end the first
+mute once the session stopped (50 ms at least). Expected recovery is 0.6-0.7 s. If it does not help,
+a second kick follows 0.5 s later with the 1 s mute that is proven here; the reopen still waits 10 s.
+
+### 2027-01-02: the short mute on real stalls
+
+Log of the faster build from 2026-12-29 to 2027-01-02, 162 streaming episodes, 22 of them kicked:
+
+- 7 had audio after the short mute alone, 500-813 ms after the jack: the short mute works.
+- 4 had audio after the second, 1 s mute, 2.3-5.5 s after the jack. In three of them it came
+  2.4-3.6 s after the unmute, so the phone may simply have started playing then.
+- 11 had no audio before the stream ended or the connection was reopened (4 reopens, 1 give-up).
+  Three of these came in a row on 2027-01-02 within a minute: two mutes each, and a reopen did not
+  bring audio back either. Unexplained: a stall that no repair fixes, or a phone streaming silence.
