@@ -102,10 +102,11 @@ namespace apc::stall
 		return std::nullopt;
 	}
 
-	// True while the source streams (AVDTP started), from the KS jack description of the bridge
+	// True while the phone keeps its audio stream open (AVDTP started), playing or not, from the KS
+	// jack description of the bridge
 	// pin. The topology objects are activated anew on every call: a cached IKsJackDescription
 	// keeps returning the value it had when it was activated (measured).
-	inline std::optional<bool> ReadStreaming(IMMDevice* capture)
+	inline std::optional<bool> ReadStreamOpen(IMMDevice* capture)
 	{
 		wil::com_ptr<IDeviceTopology> topology;
 		wil::com_ptr<IConnector> connector;

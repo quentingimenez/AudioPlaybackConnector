@@ -30,11 +30,7 @@ constexpr HRESULT APC_S_PARENT_GONE = static_cast<HRESULT>(0x20000003);  // 父�
 constexpr HRESULT APC_E_CREATE_FAILED = static_cast<HRESULT>(0xA0000001);     // TryCreateFromId 回傳 null
 constexpr HRESULT APC_E_REQUEST_TIMED_OUT = static_cast<HRESULT>(0xA0000002);
 constexpr HRESULT APC_E_DENIED_BY_SYSTEM = static_cast<HRESULT>(0xA0000003);
-// The connection was open but its sink received no audio while the phone streamed, and the
-// watchdog's session kicks did not bring it back (WatchAudioStream). The parent opens the
-// connection again. 0xA0000004 was the removed APC_E_ENDPOINT_NOT_ACTIVE: not reused.
-// See docs/research/2026-09-12-bt-interrupt-no-sound.md.
-constexpr HRESULT APC_E_AUDIO_STALLED = static_cast<HRESULT>(0xA0000005);
+// 0xA0000004 (APC_E_ENDPOINT_NOT_ACTIVE) and 0xA0000005 (APC_E_AUDIO_STALLED) were removed: not reused.
 
 namespace apc
 {
@@ -50,7 +46,6 @@ namespace apc
 		case APC_E_CREATE_FAILED:     return L"could not create the connection";
 		case APC_E_REQUEST_TIMED_OUT: return L"open timed out";
 		case APC_E_DENIED_BY_SYSTEM:  return L"open denied by Windows";
-		case APC_E_AUDIO_STALLED:     return L"audio stalled, reopen";
 		default:                      break;
 		}
 		// 0xCxxxxxxx is an NTSTATUS error: an unhandled exception ended the process.
@@ -58,8 +53,9 @@ namespace apc
 	}
 
 	// Remembers what was last seen on an open connection. Windows gives no reason for a closed
-	// connection, but silence is a hint when streaming is still 1: a lost radio link should leave
-	// seconds of it before the end. With streaming=0 the phone had simply stopped playing.
+	// connection, but silence is a hint when the stream is still open: a lost radio link should leave
+	// seconds of it before the end. A closed stream means that the phone had stopped playing;
+	// an open one does not prove that it was playing.
 	class ConnectionTrace
 	{
 	public:
@@ -76,14 +72,14 @@ namespace apc
 
 		std::wstring Describe(uint64_t nowMs) const
 		{
-			std::wstring text = L"open for " + std::to_wstring(nowMs - m_openedMs) + L" ms, streaming=";
+			std::wstring text = L"open for " + std::to_wstring(nowMs - m_openedMs) + L" ms, stream open=";
 			if (!m_last)
 			{
 				text += L"never read";
 			}
 			else
 			{
-				text += !m_last->streaming ? L"unreadable" : *m_last->streaming ? L"1" : L"0";
+				text += !m_last->streamOpen ? L"unreadable" : *m_last->streamOpen ? L"1" : L"0";
 				text += L" (read " + std::to_wstring(nowMs - m_last->nowMs) + L" ms before)";
 			}
 			text += L", last audio ";

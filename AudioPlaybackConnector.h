@@ -181,9 +181,6 @@ constexpr uint64_t WATCHDOG_BIND_RETRY_MS = 2000;
 constexpr DWORD WATCHDOG_KICK_MIN_MS = 50;
 constexpr DWORD WATCHDOG_KICK_PROBE_MS = 10;
 constexpr DWORD WATCHDOG_KICK_MAX_MS = 1000;
-// A device reopened for silence gets no second automatic reopen within this time.
-constexpr uint64_t STALL_REOPEN_COOLDOWN_MS = 120000;
-std::unordered_map<std::wstring, uint64_t> g_lastStallReopen; // deviceId -> GetTickCount64()
 // 待重连队列：带 DeviceInformation，解析失败时 UI 才能给出可重试的错误显示
 struct PendingReconnect
 {
