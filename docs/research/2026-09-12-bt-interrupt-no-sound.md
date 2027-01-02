@@ -152,4 +152,14 @@ The first version needed about 2 s: 1 s to call the stall, 1 s of mute. Neither 
 New timings: sample every 50 ms until audio is heard, kick after 350 ms of silence, end the first
 mute once the session stopped (50 ms at least). Expected recovery is 0.6-0.7 s. If it does not help,
 a second kick follows 0.5 s later with the 1 s mute that is proven here; the reopen still waits 10 s.
-Not yet measured on a real stall: the short mute itself.
+
+### 2027-01-02: the short mute on real stalls
+
+Log of the faster build from 2026-12-29 to 2027-01-02, 162 streaming episodes, 22 of them kicked:
+
+- 7 had audio after the short mute alone, 500-813 ms after the jack: the short mute works.
+- 4 had audio after the second, 1 s mute, 2.3-5.5 s after the jack. In three of them it came
+  2.4-3.6 s after the unmute, so the phone may simply have started playing then.
+- 11 had no audio before the stream ended or the connection was reopened (4 reopens, 1 give-up).
+  Three of these came in a row on 2027-01-02 within a minute: two mutes each, and a reopen did not
+  bring audio back either. Unexplained: a stall that no repair fixes, or a phone streaming silence.
